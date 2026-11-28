@@ -418,4 +418,27 @@ mod tests {
         assert_eq!(single_hits.len(), 1);
         assert!(single_hits[0].starts_with("hello.rs:1:"));
     }
+
+    #[test]
+    fn ompignore_excludes_tracked_files_from_grep_and_glob() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".ompignore"), "ignored_fixture.rs\ngenerated/\n").unwrap();
+        fs::create_dir_all(root.join("generated")).unwrap();
+        fs::write(root.join("kept.rs"), "fn needle_ompignore() {}\n").unwrap();
+        fs::write(
+            root.join("ignored_fixture.rs"),
+            "fn needle_ompignore() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("generated/gen.rs"), "fn needle_ompignore() {}\n").unwrap();
+
+        let hits = grep_compact(root, "needle_ompignore", Some(10)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].starts_with("kept.rs:1:"));
+
+        let files = glob_files(root, &["*.rs".to_string()], true, None).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(normalize_rel_path(&files[0]), "kept.rs");
+    }
 }

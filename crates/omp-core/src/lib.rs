@@ -2,6 +2,7 @@ pub mod config;
 pub mod error;
 pub mod protocol;
 pub mod session;
+pub mod skills;
 pub mod tool;
 pub mod vfs;
 pub mod workflow;

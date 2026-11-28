@@ -687,6 +687,29 @@ impl TuiState {
                 self.finish_active_assistant_stream();
                 self.bump_generation();
             }
+            AgentEvent::SkillActivated { name } => {
+                self.push_system_message(format!("Skill activated: {name}"));
+            }
+            AgentEvent::AdvisorVerdict { passed, summary } => {
+                let tag = if *passed { "PASS" } else { "BLOCKING_ISSUES" };
+                self.push_system_message(format!("Advisor audit [{tag}]: {summary}"));
+            }
+            AgentEvent::LoopStallDetected {
+                signature,
+                repeat_count,
+            } => {
+                self.push_system_message(format!(
+                    "Loop stall detected ({repeat_count}x, sig {signature})"
+                ));
+            }
+            AgentEvent::ContextCompacted {
+                removed_turns,
+                summary_bytes,
+            } => {
+                self.push_system_message(format!(
+                    "Compacted {removed_turns} old turns ({summary_bytes}B checkpoint)"
+                ));
+            }
             AgentEvent::SystemNotice { message } => {
                 self.push_system_message(message.clone());
             }
@@ -1195,6 +1218,7 @@ enum ControlKeyAction {
 pub const fn role_badge_label(role: ModelRole) -> &'static str {
     match role {
         ModelRole::Explorer => "EXPLORER",
+        ModelRole::Fast => "FAST",
         ModelRole::Coder => "CODER",
         ModelRole::Advisor => "ADVISOR",
         ModelRole::Router => "ROUTER",

@@ -123,7 +123,7 @@ impl CapabilityMask {
     /// Returns the canonical zero-trust `CapabilityMask` assigned to `role`.
     pub const fn for_role(role: ModelRole) -> Self {
         match role {
-            ModelRole::Explorer => Self::EXPLORER,
+            ModelRole::Explorer | ModelRole::Fast => Self::EXPLORER,
             ModelRole::Coder => Self::CODER,
             ModelRole::Advisor => Self::ADVISOR,
             ModelRole::Router | ModelRole::Compactor => Self::EMPTY,
@@ -208,8 +208,10 @@ impl CapabilityMask {
     pub fn required_for_toolset(toolset: &str, op: Option<&str>) -> Self {
         match (toolset, op) {
             ("dap" | "kernel", _) => Self::TOOLSET_MOUNT.union(Self::WORKSPACE_EXEC),
-            ("boat" | "browser" | "ssh", _) => Self::TOOLSET_MOUNT.union(Self::NETWORK),
-            ("memory", _) | ("docs", Some("read_pdf" | "query_sqlite")) => {
+            ("boat" | "browser" | "ssh" | "web_search" | "github", _) => {
+                Self::TOOLSET_MOUNT.union(Self::NETWORK)
+            }
+            ("memory" | "skills", _) | ("docs", Some("read_pdf" | "query_sqlite")) => {
                 Self::TOOLSET_MOUNT.union(Self::READ)
             }
             ("docs", _) => Self::TOOLSET_MOUNT.union(Self::READ).union(Self::NETWORK),

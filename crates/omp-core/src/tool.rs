@@ -245,6 +245,27 @@ pub fn lazy_toolset_catalog() -> BTreeMap<String, ToolsetSpec> {
             "Sandboxed WASM (wasmtime) plugin loader, fuel-bounded execution, and capability audit",
             vec!["load", "invoke", "list", "unload"],
         ),
+        (
+            "skills",
+            "Open Agent Skills (SKILL.md) progressive discovery, activation, and project OMP.md/AGENTS.md context",
+            vec!["list", "activate", "context"],
+        ),
+        (
+            "web_search",
+            "SSRF-guarded web search and markdown extraction via reqwest + SecretMasker",
+            vec!["search", "fetch"],
+        ),
+        (
+            "github",
+            "GitHub REST API issues/PR/diff reader & writer with SecretMasker and untrusted-data framing",
+            vec![
+                "get_issue",
+                "list_issues",
+                "get_pr",
+                "get_pr_diff",
+                "comment",
+            ],
+        ),
     ];
 
     entries

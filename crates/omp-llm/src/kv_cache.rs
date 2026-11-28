@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use omp_core::config::WireProtocol;
 use omp_core::error::{OmpError, Result};
 use omp_core::session::{SessionNode, TurnRole};
+use omp_core::skills::{ProjectContextSlice, SkillIndexEntry};
 use omp_core::tool::{
     CoreToolId, ToolDefinition, ToolsetSpec, frozen_core_tool_definitions, lazy_toolset_catalog,
 };
@@ -295,6 +296,14 @@ pub struct TailDelta {
     pub mounted_toolsets: BTreeMap<String, MountedToolsetGuide>,
     pub ttsr_injections: Vec<String>,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub project_context: Vec<ProjectContextSlice>,
+    #[serde(default)]
+    pub skill_index: Vec<SkillIndexEntry>,
+    #[serde(default)]
+    pub activated_skills: BTreeMap<String, String>,
+    #[serde(default)]
+    pub compaction_checkpoint: Option<String>,
 }
 
 impl TailDelta {
@@ -310,6 +319,13 @@ impl TailDelta {
             && self.mounted_toolsets.is_empty()
             && self.ttsr_injections.is_empty()
             && self.notes.is_empty()
+            && self.project_context.is_empty()
+            && self.skill_index.is_empty()
+            && self.activated_skills.is_empty()
+            && self
+                .compaction_checkpoint
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
     }
 
     /// Mounts a known catalog toolset from `omp_core::tool::lazy_toolset_catalog()` into the tail.
@@ -347,6 +363,22 @@ impl TailDelta {
         self.notes.push(note.into());
     }
 
+    pub fn set_project_context(&mut self, context: Vec<ProjectContextSlice>) {
+        self.project_context = context;
+    }
+
+    pub fn set_skill_index(&mut self, index: Vec<SkillIndexEntry>) {
+        self.skill_index = index;
+    }
+
+    pub fn activate_skill(&mut self, name: impl Into<String>, body: impl Into<String>) {
+        self.activated_skills.insert(name.into(), body.into());
+    }
+
+    pub fn set_compaction_checkpoint(&mut self, summary: Option<String>) {
+        self.compaction_checkpoint = summary.filter(|s| !s.trim().is_empty());
+    }
+
     /// Merges another `TailDelta` after `self` deterministically.
     #[must_use]
     pub fn merged_with(&self, overlay: &Self) -> Self {
@@ -361,6 +393,18 @@ impl TailDelta {
         out.ttsr_injections
             .extend(overlay.ttsr_injections.iter().cloned());
         out.notes.extend(overlay.notes.iter().cloned());
+        if !overlay.project_context.is_empty() {
+            out.project_context.clone_from(&overlay.project_context);
+        }
+        if !overlay.skill_index.is_empty() {
+            out.skill_index.clone_from(&overlay.skill_index);
+        }
+        for (k, v) in &overlay.activated_skills {
+            out.activated_skills.insert(k.clone(), v.clone());
+        }
+        if let Some(cp) = &overlay.compaction_checkpoint {
+            out.compaction_checkpoint = Some(cp.clone());
+        }
         out
     }
 
@@ -371,6 +415,47 @@ impl TailDelta {
         }
         let mut sections = Vec::new();
 
+        if !self.project_context.is_empty() {
+            let rendered: Vec<String> = self
+                .project_context
+                .iter()
+                .map(|s| format!("<!-- {} -->\n{}", s.relative_path, s.content.trim()))
+                .collect();
+            sections.push(format!(
+                "<project_context>\n{}\n</project_context>",
+                rendered.join("\n\n")
+            ));
+        }
+        if !self.skill_index.is_empty() {
+            let rendered: Vec<String> = self
+                .skill_index
+                .iter()
+                .map(|s| format!("- {}: {}", s.name, s.description))
+                .collect();
+            sections.push(format!(
+                "<available_skills>\n{}\n</available_skills>",
+                rendered.join("\n")
+            ));
+        }
+        if !self.activated_skills.is_empty() {
+            let rendered: Vec<String> = self
+                .activated_skills
+                .iter()
+                .map(|(name, body)| format!("## skill:{name}\n{}", body.trim()))
+                .collect();
+            sections.push(format!(
+                "<activated_skills>\n{}\n</activated_skills>",
+                rendered.join("\n---\n")
+            ));
+        }
+        if let Some(checkpoint) = &self.compaction_checkpoint
+            && !checkpoint.trim().is_empty()
+        {
+            sections.push(format!(
+                "<compaction_checkpoint>\n{}\n</compaction_checkpoint>",
+                checkpoint.trim()
+            ));
+        }
         if let Some(git) = &self.git_status
             && !git.trim().is_empty()
         {
@@ -617,6 +702,25 @@ impl PrefixLockedRequestBuilder {
         }
         forked.mounted_toolsets.clone_from(&self.mounted_toolsets);
         Ok(forked)
+    }
+
+    /// Drops the oldest turns while preserving the most recent `keep_recent` turns and the
+    /// immutable KV-cache prefix invariant (caller stores the structured summary in `TailDelta`).
+    pub fn compact_oldest_turns(&mut self, keep_recent: usize) -> Result<usize> {
+        self.assert_prefix_invariant()?;
+        if self.turns.len() <= keep_recent {
+            return Ok(0);
+        }
+        let drop_count = self.turns.len() - keep_recent;
+        let retained = self.turns.split_off(drop_count);
+        self.turns = retained;
+        self.turn_hashes = self
+            .turns
+            .iter()
+            .map(TurnMessage::canonical_blake3)
+            .collect();
+        self.assert_prefix_invariant()?;
+        Ok(drop_count)
     }
 
     /// Lazily mounts a core-catalog toolset into the session tail without touching the frozen prefix.

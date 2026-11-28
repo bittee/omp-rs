@@ -705,11 +705,15 @@ pub struct TieredRouter {
 
 impl TieredRouter {
     pub fn from_config(config: &TieredModelConfig) -> Result<Self> {
-        Self::with_client_configs(
+        let mut router = Self::with_client_configs(
             ClientConfig::from_endpoint_lazy(&config.explorer),
             ClientConfig::from_endpoint_lazy(&config.coder),
             ClientConfig::from_endpoint_lazy(&config.advisor),
-        )
+        )?;
+        if let Some(fast) = &config.fast {
+            router = router.with_fast_client(ClientConfig::from_endpoint_lazy(fast));
+        }
+        Ok(router)
     }
 
     pub fn with_client_configs(
@@ -722,6 +726,7 @@ impl TieredRouter {
             explorer: explorer.endpoint.clone(),
             coder: coder.endpoint.clone(),
             advisor: advisor.endpoint.clone(),
+            fast: None,
         };
         let mut clients = HashMap::new();
         clients.insert(ModelRole::Explorer, explorer);
@@ -744,6 +749,15 @@ impl TieredRouter {
         })
     }
 
+    /// Attaches an optional dedicated [`ModelRole::Fast`] client for cheap/fast summarization & skill ranking.
+    #[must_use]
+    pub fn with_fast_client(mut self, fast: ClientConfig) -> Self {
+        self.config.fast = Some(fast.endpoint.clone());
+        self.clients.insert(ModelRole::Fast, fast);
+        self.metrics.insert(ModelRole::Fast, TierMetrics::default());
+        self
+    }
+
     #[must_use]
     pub const fn with_advisor_failure_threshold(mut self, threshold: usize) -> Self {
         self.advisor_failure_threshold = threshold;
@@ -755,7 +769,8 @@ impl TieredRouter {
     }
 
     pub fn client_config(&self, role: ModelRole) -> Option<&ClientConfig> {
-        self.clients.get(&normalize_tier(role))
+        let key = self.resolve_effective_role(role);
+        self.clients.get(&key)
     }
 
     pub fn http_client(&self) -> &LlmHttpClient {
@@ -763,14 +778,22 @@ impl TieredRouter {
     }
 
     pub fn tier_metrics(&self, role: ModelRole) -> Option<&TierMetrics> {
-        self.metrics.get(&normalize_tier(role))
+        let key = self.resolve_effective_role(role);
+        self.metrics.get(&key)
     }
 
-    /// Selects the optimal tier (`Explorer`, `Coder`, or `Advisor`) using task phase,
+    fn resolve_effective_role(&self, role: ModelRole) -> ModelRole {
+        if role == ModelRole::Fast && self.clients.contains_key(&ModelRole::Fast) {
+            return ModelRole::Fast;
+        }
+        normalize_tier(role)
+    }
+
+    /// Selects the optimal tier (`Explorer`, `Fast`, `Coder`, or `Advisor`) using task phase,
     /// repeated-failure escalation, audit flags, and measured EWMA latency.
     pub fn select_role(&self, ctx: &RoutingContext) -> RoutingDecision {
         if let Some(forced) = ctx.forced_role {
-            let role = normalize_tier(forced);
+            let role = self.resolve_effective_role(forced);
             return self.decision(role, "explicit caller override");
         }
 
@@ -955,6 +978,11 @@ impl TieredRouter {
 
     fn decision(&self, role: ModelRole, reason: impl Into<String>) -> RoutingDecision {
         let endpoint = match role {
+            ModelRole::Fast => self
+                .config
+                .fast
+                .clone()
+                .unwrap_or_else(|| self.config.explorer.clone()),
             ModelRole::Explorer | ModelRole::Router | ModelRole::Compactor => {
                 self.config.explorer.clone()
             }
@@ -973,7 +1001,9 @@ impl TieredRouter {
 
 const fn normalize_tier(role: ModelRole) -> ModelRole {
     match role {
-        ModelRole::Explorer | ModelRole::Router | ModelRole::Compactor => ModelRole::Explorer,
+        ModelRole::Explorer | ModelRole::Router | ModelRole::Compactor | ModelRole::Fast => {
+            ModelRole::Explorer
+        }
         ModelRole::Coder => ModelRole::Coder,
         ModelRole::Advisor => ModelRole::Advisor,
     }

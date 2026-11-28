@@ -160,6 +160,16 @@ pub enum Commands {
         #[command(subcommand)]
         action: DaemonCommand,
     },
+    /// Analyze the repository and generate a starter `AGENTS.md` / `OMP.md` project guide.
+    Init {
+        /// Overwrite an existing `AGENTS.md` / `OMP.md` if present.
+        #[arg(long)]
+        force: bool,
+
+        /// Target filename (`AGENTS.md` or `OMP.md`).
+        #[arg(long, default_value = "AGENTS.md")]
+        file: String,
+    },
 }
 
 /// Resolved startup execution target.
@@ -172,6 +182,10 @@ pub enum ResolvedAction {
         budget: usize,
         path: Option<PathBuf>,
         json: bool,
+    },
+    Init {
+        force: bool,
+        file: String,
     },
     Daemon(DaemonActionKind),
     Run {
@@ -212,6 +226,10 @@ impl Cli {
                 budget: *budget,
                 path: path.clone(),
                 json: *json,
+            },
+            Some(Commands::Init { force, file }) => ResolvedAction::Init {
+                force: *force,
+                file: file.clone(),
             },
             Some(Commands::Daemon { action }) => ResolvedAction::Daemon(match action {
                 DaemonCommand::Start {
@@ -573,6 +591,31 @@ pub fn agent_event_to_acp_notification(session_id: &str, event: &AgentEvent) -> 
             "sessionUpdate": "turn_finished",
             "stopReason": stop_reason
         }),
+        AgentEvent::SkillActivated { name } => json!({
+            "sessionUpdate": "skill_activated",
+            "name": name
+        }),
+        AgentEvent::AdvisorVerdict { passed, summary } => json!({
+            "sessionUpdate": "advisor_verdict",
+            "passed": passed,
+            "summary": summary
+        }),
+        AgentEvent::LoopStallDetected {
+            signature,
+            repeat_count,
+        } => json!({
+            "sessionUpdate": "loop_stall_detected",
+            "signature": signature,
+            "repeatCount": repeat_count
+        }),
+        AgentEvent::ContextCompacted {
+            removed_turns,
+            summary_bytes,
+        } => json!({
+            "sessionUpdate": "context_compacted",
+            "removedTurns": removed_turns,
+            "summaryBytes": summary_bytes
+        }),
         AgentEvent::SystemNotice { message } => json!({
             "sessionUpdate": "system_notice",
             "message": message
@@ -655,7 +698,11 @@ impl EventSink for StdoutTextSink {
             | AgentEvent::RoleChanged { .. }
             | AgentEvent::ToolPreflightStarted { .. }
             | AgentEvent::ToolCompleted { .. }
-            | AgentEvent::TurnMetrics { .. } => {}
+            | AgentEvent::TurnMetrics { .. }
+            | AgentEvent::SkillActivated { .. }
+            | AgentEvent::AdvisorVerdict { .. }
+            | AgentEvent::LoopStallDetected { .. }
+            | AgentEvent::ContextCompacted { .. } => {}
         }
     }
 }
@@ -868,6 +915,85 @@ async fn run_daemon_start(
     running.shutdown().await;
     let _ = fs::remove_file(&discovery);
     Ok(())
+}
+
+/// Inspects workspace build manifests and repo map to generate `AGENTS.md` or `OMP.md`.
+pub fn execute_init_command(workspace_root: &Path, file: &str, force: bool) -> Result<PathBuf> {
+    let filename = match file {
+        "AGENTS.md" | "OMP.md" => file,
+        other => {
+            return Err(OmpError::InvalidArgs {
+                tool: "init".to_string(),
+                message: format!("unsupported init target '{other}'; expected AGENTS.md or OMP.md"),
+            });
+        }
+    };
+    let target = workspace_root.join(filename);
+    if target.exists() && !force {
+        return Err(OmpError::InvalidArgs {
+            tool: "init".to_string(),
+            message: format!(
+                "{} already exists; re-run with --force to overwrite",
+                target.display()
+            ),
+        });
+    }
+
+    let mut stacks = Vec::new();
+    let mut commands = Vec::new();
+    if workspace_root.join("Cargo.toml").is_file() {
+        stacks.push("Rust (`Cargo.toml`)");
+        commands.push("- Format & lint: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`");
+        commands.push("- Test suite: `cargo test --workspace`");
+    }
+    if workspace_root.join("package.json").is_file() {
+        stacks.push("Node / TypeScript (`package.json`)");
+        commands.push(
+            "- Check/Test: inspect scripts in `package.json` (`npm test`, `pnpm test`, `bun test`)",
+        );
+    }
+    if workspace_root.join("pyproject.toml").is_file() {
+        stacks.push("Python (`pyproject.toml`)");
+        commands.push("- Test & lint: `pytest` / `ruff check`");
+    }
+    if workspace_root.join("go.mod").is_file() {
+        stacks.push("Go (`go.mod`)");
+        commands.push("- Test & vet: `go test ./... && go vet ./...`");
+    }
+    if stacks.is_empty() {
+        stacks.push("Generic repository");
+    }
+
+    let map_rendered = build_repo_map(&RepoMapConfig::new(workspace_root, 1200))
+        .map(|m| m.rendered)
+        .unwrap_or_default();
+
+    let mut content = format!(
+        "# Repository Guide (`{filename}`)\n\n\
+         ## Detected Stack\n{}\n\n\
+         ## Verification Commands\n{}\n\n\
+         ## Agent Workflow\n\
+         - Read files with Hashline anchors before editing via `hash_edit`.\n\
+         - Exclude generated fixtures/vendor artifacts from agent search via `.ompignore`.\n",
+        stacks
+            .iter()
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        if commands.is_empty() {
+            "- Inspect repository scripts before running build commands.".to_string()
+        } else {
+            commands.join("\n")
+        }
+    );
+    if !map_rendered.trim().is_empty() {
+        content.push_str("\n## Key Modules & Symbols\n```text\n");
+        content.push_str(map_rendered.trim());
+        content.push_str("\n```\n");
+    }
+
+    fs::write(&target, content)?;
+    Ok(target)
 }
 
 async fn attach_daemon_if_requested(
@@ -1386,5 +1512,27 @@ mod tests {
         let line = String::from_utf8(buf).expect("utf8");
         assert!(line.ends_with('\n'));
         assert!(line.contains("turn_finished"));
+    }
+
+    #[test]
+    fn omp_init_generates_agents_md_and_respects_force() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").expect("toml");
+        std::fs::write(
+            temp.path().join("lib.rs"),
+            "pub fn sample_helper() -> i32 { 7 }\n",
+        )
+        .expect("rs");
+
+        let created = execute_init_command(temp.path(), "AGENTS.md", false).expect("init");
+        let content = std::fs::read_to_string(&created).expect("read");
+        assert!(content.contains("Cargo.toml"));
+        assert!(content.contains("sample_helper"));
+
+        let err = execute_init_command(temp.path(), "AGENTS.md", false).expect_err("exists");
+        assert!(err.to_string().contains("--force"));
+
+        let forced = execute_init_command(temp.path(), "AGENTS.md", true).expect("force");
+        assert_eq!(forced, created);
     }
 }

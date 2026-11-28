@@ -780,6 +780,7 @@ fn estimate_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
 const fn role_color(role: ModelRole) -> Color {
     match role {
         ModelRole::Explorer => Color::Green,
+        ModelRole::Fast => Color::LightBlue,
         ModelRole::Coder => Color::Cyan,
         ModelRole::Advisor => Color::Magenta,
         ModelRole::Router => Color::Yellow,

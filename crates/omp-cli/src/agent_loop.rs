@@ -8,6 +8,7 @@ use omp_core::config::{ModelEndpoint, ModelRole, TieredModelConfig, WireProtocol
 use omp_core::error::{OmpError, Result};
 use omp_core::protocol::{AgentEvent, UiCommand};
 use omp_core::session::{SessionStore, TurnRole};
+use omp_core::skills::load_project_context_hierarchy;
 use omp_core::tool::{ToolContext, ToolOutput};
 use omp_core::vfs::TimeTravelStore;
 use omp_core::workflow::CapabilityMask;
@@ -48,6 +49,7 @@ pub struct AgentConfig {
     pub max_tool_iterations: usize,
     pub forced_role: Option<ModelRole>,
     pub enable_subagent_delegate: bool,
+    pub enable_advisor_pre_finish_audit: bool,
 }
 
 impl AgentConfig {
@@ -101,7 +103,14 @@ impl AgentConfig {
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
             forced_role: None,
             enable_subagent_delegate: true,
+            enable_advisor_pre_finish_audit: true,
         }
+    }
+
+    #[must_use]
+    pub const fn with_advisor_pre_finish_audit(mut self, enabled: bool) -> Self {
+        self.enable_advisor_pre_finish_audit = enabled;
+        self
     }
 
     #[must_use]
@@ -258,6 +267,7 @@ impl SubagentLlmDelegate for RuntimeSubagentDelegate {
         cfg.models = self.models.clone();
         cfg.forced_role = Some(role);
         cfg.enable_subagent_delegate = false;
+        cfg.enable_advisor_pre_finish_audit = false;
         cfg.max_tool_iterations = 8;
         cfg.max_tokens = self.max_tokens;
         cfg.system_prompt = format!(
@@ -465,6 +475,13 @@ impl AgentRuntime {
         }
 
         let mut tail_delta = TailDelta::new();
+        populate_initial_tail_delta(
+            &self.config.workspace_root,
+            &self.tools,
+            user_prompt,
+            &mut tail_delta,
+            sink,
+        );
         let mut total_input_tokens = 0u64;
         let mut total_cached_tokens = 0u64;
         let mut total_output_tokens = 0u64;
@@ -473,6 +490,7 @@ impl AgentRuntime {
         let mut ttsr_aborts = 0usize;
         let mut mutated_files_all = BTreeSet::new();
         let mut turns_executed = 0usize;
+        let mut advisor_fix_rounds = 0usize;
         let mut final_text = String::new();
         let mut final_stop_reason = "stop".to_string();
 
@@ -668,8 +686,10 @@ impl AgentRuntime {
                     stop_reason,
                     ..
                 } => {
-                    // Reset ephemeral tail delta for next turn (mounted toolsets persist in prefix_builder).
+                    // Reset ephemeral tail delta for next turn while keeping skills/context index.
+                    let prev_diagnostics = std::mem::take(&mut tail_delta.diagnostics);
                     tail_delta = TailDelta::new();
+                    refresh_tail_delta(&self.config.workspace_root, &self.tools, &mut tail_delta);
                     record_usage_metrics(
                         sink,
                         &usage,
@@ -745,6 +765,48 @@ impl AgentRuntime {
                         .append_assistant(masked_text.clone(), records)?;
 
                     if tool_calls.is_empty() {
+                        if self.config.enable_advisor_pre_finish_audit
+                            && !mutated_files_all.is_empty()
+                        {
+                            let mutated_list: Vec<PathBuf> =
+                                mutated_files_all.iter().cloned().collect();
+                            let audit_outcome = self
+                                .run_advisor_pre_finish_audit(
+                                    user_prompt,
+                                    &mutated_list,
+                                    &prev_diagnostics,
+                                    sink,
+                                )
+                                .await;
+                            if let Ok((passed, summary, usage)) = audit_outcome {
+                                record_usage_metrics(
+                                    sink,
+                                    &usage,
+                                    &mut total_input_tokens,
+                                    &mut total_cached_tokens,
+                                    &mut total_output_tokens,
+                                );
+                                sink.emit(AgentEvent::AdvisorVerdict {
+                                    passed,
+                                    summary: summary.clone(),
+                                });
+                                if !passed && advisor_fix_rounds < 1 {
+                                    advisor_fix_rounds += 1;
+                                    let fix_prompt = format!(
+                                        "Advisor pre-finish audit reported BLOCKING_ISSUES. Fix only these issues accurately in one pass:\n{summary}"
+                                    );
+                                    tail_delta.push_note(summary);
+                                    self.session_store.append_node(
+                                        &self.session_id,
+                                        TurnRole::User,
+                                        &fix_prompt,
+                                        None,
+                                    )?;
+                                    self.prefix_builder.append_user(fix_prompt)?;
+                                    continue;
+                                }
+                            }
+                        }
                         final_text = masked_text;
                         final_stop_reason.clone_from(&stop_reason);
                         sink.emit(AgentEvent::TurnFinished { stop_reason });
@@ -1098,6 +1160,166 @@ impl AgentRuntime {
         }
         self.prefix_builder.assert_prefix_invariant()
     }
+
+    async fn run_advisor_pre_finish_audit(
+        &mut self,
+        user_prompt: &str,
+        mutated_files: &[PathBuf],
+        recent_diagnostics: &[String],
+        sink: &dyn EventSink,
+    ) -> Result<(bool, String, TokenUsage)> {
+        const ADVISOR_AUDIT_PROMPT: &str = "You are the mandatory pre-finish Advisor diff critic. \
+Inspect ONLY the mutated git diff, initial user task, and latest diagnostics/test context. \
+Do NOT rewrite unrelated code or suggest cosmetic refactoring. \
+Return ONLY either:\n\
+- `PASS: <short confirmation>`\n\
+- `BLOCKING_ISSUES:` followed by concrete file:line bugs, unhandled errors, regressions, secret leaks, or out-of-scope edits.";
+
+        let diff_text = collect_audit_diff(
+            &self.config.workspace_root,
+            mutated_files,
+            self.tools.state(),
+        );
+        let files_list = mutated_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let diag_block = if recent_diagnostics.is_empty() {
+            "none".to_string()
+        } else {
+            recent_diagnostics.join("\n")
+        };
+
+        let mut audit_builder = PrefixLockedRequestBuilder::new(ADVISOR_AUDIT_PROMPT, "");
+        audit_builder.append_user(format!(
+            "User Task:\n{}\n\nMutated Files: {files_list}\n\nDiagnostics:\n{diag_block}\n\nDiff / File Snapshot:\n{diff_text}",
+            self.tools.state().mask_text(user_prompt)
+        ))?;
+        let audit_req = audit_builder.build(&TailDelta::new())?;
+        let audit_ctx = RoutingContext {
+            phase: Some(TurnPhase::FinalAudit),
+            is_final_audit: true,
+            forced_role: Some(ModelRole::Advisor),
+            ..RoutingContext::default()
+        };
+
+        sink.emit(AgentEvent::RoleChanged {
+            role: ModelRole::Advisor,
+        });
+        let (_, outcome) = self
+            .router
+            .stream_turn(&audit_ctx, &audit_req, 1024, None, None)
+            .await?;
+        self.last_emitted_role = Some(ModelRole::Advisor);
+
+        match outcome {
+            StreamOutcome::Completed { text, usage, .. } => {
+                let (passed, summary) = parse_advisor_verdict(&self.tools.state().mask_text(&text));
+                Ok((passed, summary, usage))
+            }
+            StreamOutcome::TtsrAborted { .. } => Ok((
+                true,
+                "PASS (audit stream interrupted)".to_string(),
+                TokenUsage::default(),
+            )),
+        }
+    }
+}
+
+fn populate_initial_tail_delta(
+    workspace_root: &Path,
+    tools: &CoreToolRegistry,
+    user_prompt: &str,
+    tail: &mut TailDelta,
+    sink: &dyn EventSink,
+) {
+    let context = load_project_context_hierarchy(workspace_root, workspace_root);
+    tail.set_project_context(context);
+
+    let state = tools.state();
+    tail.set_skill_index(state.skills.index());
+
+    let matched = state.skills.match_relevant(user_prompt, &[], 2);
+    for doc in matched {
+        let mut already = state.activated_skills.write();
+        if !already.contains_key(&doc.meta.name) {
+            already.insert(doc.meta.name.clone(), doc.body.clone());
+            sink.emit(AgentEvent::SkillActivated {
+                name: doc.meta.name.clone(),
+            });
+        }
+        tail.activate_skill(doc.meta.name.clone(), doc.body.clone());
+    }
+    for (name, body) in state.activated_skills.read().iter() {
+        tail.activate_skill(name.clone(), body.clone());
+    }
+}
+
+fn refresh_tail_delta(workspace_root: &Path, tools: &CoreToolRegistry, tail: &mut TailDelta) {
+    let context = load_project_context_hierarchy(workspace_root, workspace_root);
+    tail.set_project_context(context);
+    let state = tools.state();
+    tail.set_skill_index(state.skills.index());
+    for (name, body) in state.activated_skills.read().iter() {
+        tail.activate_skill(name.clone(), body.clone());
+    }
+}
+
+fn collect_audit_diff(
+    workspace_root: &Path,
+    mutated_files: &[PathBuf],
+    state: &ToolRuntimeState,
+) -> String {
+    let mut args = vec!["diff".to_string(), "HEAD".to_string(), "--".to_string()];
+    for rel in mutated_files {
+        args.push(rel.to_string_lossy().to_string());
+    }
+    if let Ok(output) = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(workspace_root)
+        .output()
+        && output.status.success()
+    {
+        let diff = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !diff.is_empty() {
+            return truncate_utf8_bytes(&state.mask_text(&diff), 16 * 1024);
+        }
+    }
+
+    let mut fallback = String::new();
+    for rel in mutated_files {
+        let full = workspace_root.join(rel);
+        if let Ok(content) = std::fs::read_to_string(&full) {
+            use std::fmt::Write as _;
+            let _ = write!(fallback, "=== {} ===\n{content}\n", rel.display());
+        }
+    }
+    truncate_utf8_bytes(&state.mask_text(&fallback), 16 * 1024)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...[truncated]", &s[..end])
+}
+
+fn parse_advisor_verdict(raw: &str) -> (bool, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (true, "PASS".to_string());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("BLOCKING_ISSUES") && !upper.starts_with("PASS") {
+        (false, trimmed.to_string())
+    } else {
+        (true, trimmed.to_string())
+    }
 }
 
 fn record_usage_metrics(
@@ -1350,7 +1572,7 @@ mod tests {
         let state =
             Arc::new(crate::tools_impl::ToolRuntimeState::new(temp.path(), false).expect("state"));
         let registry = Arc::new(CoreToolRegistry::new(state));
-        let cfg = AgentConfig::from_env(temp.path());
+        let cfg = AgentConfig::from_env(temp.path()).with_advisor_pre_finish_audit(false);
         let mut runtime = AgentRuntime::new(cfg, registry, router).expect("runtime");
         let baseline_hash = runtime.prefix_blake3().to_string();
 
@@ -1519,7 +1741,7 @@ mod tests {
                 .with_ephemeral(true),
         );
         let registry = Arc::new(CoreToolRegistry::new(state));
-        let cfg = AgentConfig::from_env(temp.path());
+        let cfg = AgentConfig::from_env(temp.path()).with_advisor_pre_finish_audit(false);
         let mut runtime = AgentRuntime::new(cfg, registry, router).expect("runtime");
 
         let sink = CollectSink::default();
@@ -1570,5 +1792,183 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).expect("disk"), "after\n");
 
         assert!(runtime.status_summary().contains(&forked_sid));
+    }
+
+    #[tokio::test]
+    async fn skills_and_project_context_inject_into_tail_delta_without_mutating_prefix() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("AGENTS.md"), "Always run cargo fmt.").expect("agents");
+        let skill_dir = temp.path().join(".omp/skills/perf-bench");
+        fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: perf-bench\ndescription: Benchmark hot loops cleanly\n---\nUse criterion microbenchmarks.\n",
+        )
+        .expect("write skill");
+
+        let (base_url, srv) = spawn_sse_server(vec![MockSseScript {
+            chunks: vec![
+                (
+                    0,
+                    format!(
+                        "data: {}\n\n",
+                        serde_json::json!({
+                            "choices": [{"index": 0, "delta": {"content": "Ready to benchmark."}}]
+                        })
+                    ),
+                ),
+                (0, openai_done_chunk("stop", 400, 300, 10)),
+            ],
+        }])
+        .await;
+
+        let endpoint = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "gpt-5.2-codex".to_string(),
+            base_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let router =
+            AgentRuntime::router_from_single_client(ClientConfig::with_api_key(&endpoint, "k"))
+                .expect("router");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let mut runtime =
+            AgentRuntime::new(AgentConfig::from_env(temp.path()), registry, router).expect("rt");
+        let baseline_hash = runtime.prefix_blake3().to_string();
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Benchmark hot loops in search crate", &sink)
+            .await
+            .expect("run_prompt");
+        let bodies = srv.await.expect("srv");
+
+        assert_eq!(report.prefix_blake3, baseline_hash);
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("<project_context>"));
+        assert!(bodies[0].contains("Always run cargo fmt."));
+        assert!(bodies[0].contains("<available_skills>"));
+        assert!(bodies[0].contains("perf-bench"));
+        assert!(bodies[0].contains("<activated_skills>"));
+        assert!(bodies[0].contains("Use criterion microbenchmarks."));
+    }
+
+    fn openai_text_script(text: &str, input: u64, cached: u64, output: u64) -> MockSseScript {
+        MockSseScript {
+            chunks: vec![
+                (
+                    0,
+                    format!(
+                        "data: {}\n\n",
+                        serde_json::json!({
+                            "choices": [{"index": 0, "delta": {"content": text}}]
+                        })
+                    ),
+                ),
+                (0, openai_done_chunk("stop", input, cached, output)),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn advisor_pre_finish_audit_blocks_once_then_passes_after_fix() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("math.rs");
+        fs::write(&target, "pub fn add() -> i32 {\n    0\n}\n").expect("write");
+        let h2_init = line_hash3("    0");
+        let h2_bug = line_hash3("    1");
+
+        // 0: coder writes buggy 1 -> 1: finishes -> 2: advisor BLOCKING_ISSUES
+        // 3: coder fixes to 2 -> 4: finishes -> 5: advisor PASS
+        let (base_url, srv) = spawn_sse_server(vec![
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("c1"),
+                            Some("hash_edit"),
+                            &format!(
+                                r#"{{"path":"math.rs","edits":[{{"start_anchor":"2:{h2_init}","replacement":"    1"}}]}}"#
+                            ),
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 400, 0, 15)),
+                ],
+            },
+            openai_text_script("Initial change complete.", 450, 350, 10),
+            openai_text_script(
+                "BLOCKING_ISSUES: math.rs:2 returns 1 instead of 2",
+                300,
+                0,
+                14,
+            ),
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("c2"),
+                            Some("hash_edit"),
+                            &format!(
+                                r#"{{"path":"math.rs","edits":[{{"start_anchor":"2:{h2_bug}","replacement":"    2"}}]}}"#
+                            ),
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 550, 420, 15)),
+                ],
+            },
+            openai_text_script("Fixed math.rs to return 2.", 600, 500, 12),
+            openai_text_script("PASS: math.rs:2 returns 2 accurately.", 310, 0, 10),
+        ])
+        .await;
+
+        let endpoint = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "gpt-5.2-codex".to_string(),
+            base_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let router =
+            AgentRuntime::router_from_single_client(ClientConfig::with_api_key(&endpoint, "k"))
+                .expect("router");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let mut runtime =
+            AgentRuntime::new(AgentConfig::from_env(temp.path()), registry, router).expect("rt");
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Make add() return 2 in math.rs", &sink)
+            .await
+            .expect("run_prompt");
+        let bodies = srv.await.expect("srv");
+
+        assert_eq!(bodies.len(), 6);
+        assert_eq!(report.final_text, "Fixed math.rs to return 2.");
+        assert!(fs::read_to_string(&target).expect("read").contains("    2"));
+
+        let events = sink.events.lock().expect("events");
+        let verdicts: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::AdvisorVerdict { passed, .. } => Some(*passed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verdicts, vec![false, true]);
     }
 }

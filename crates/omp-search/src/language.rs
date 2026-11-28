@@ -123,15 +123,25 @@ pub(crate) fn walk_workspace_files(
         .parents(has_git_ancestor)
         .max_filesize(max_file_size);
 
-    if !globs.is_empty() {
+    if respect_gitignore {
+        walk.add_custom_ignore_filename(".ompignore");
+    }
+
+    let (glob_override, has_positive_globs) = if globs.is_empty() {
+        (None, false)
+    } else {
         let mut overrides = OverrideBuilder::new(root);
+        let mut positive = false;
         for glob in globs {
+            if !glob.trim_start().starts_with('!') {
+                positive = true;
+            }
             overrides
                 .add(glob)
                 .with_context(|| format!("invalid glob override '{glob}'"))?;
         }
-        walk.overrides(overrides.build()?);
-    }
+        (Some(overrides.build()?), positive)
+    };
 
     let mut files = Vec::new();
     for entry in walk.build() {
@@ -150,6 +160,16 @@ pub(crate) fn walk_workspace_files(
             continue;
         }
         let full = entry.into_path();
+        if let Some(matcher) = &glob_override {
+            let matched = matcher.matched(&full, false);
+            if has_positive_globs {
+                if !matched.is_whitelist() {
+                    continue;
+                }
+            } else if matched.is_ignore() {
+                continue;
+            }
+        }
         let disp = display_path_for(root, &full);
         files.push((full, disp));
     }

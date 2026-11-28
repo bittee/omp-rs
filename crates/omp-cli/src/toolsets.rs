@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use omp_core::error::{OmpError, Result};
+use omp_core::skills::{SkillRegistry, load_project_context_hierarchy};
 use omp_core::workflow::CapabilityMask;
 use omp_daemon::{McpRegistry, McpServerConfig};
 use omp_lsp::{DapLaunchConfig, DapSessionManager, Position, SourceBreakpoint, WriteGatedLsp};
@@ -882,5 +883,69 @@ fn map_plugin_err(err: &PluginError) -> OmpError {
     OmpError::Provider {
         provider: "omp-plugin".to_string(),
         message: err.to_string(),
+    }
+}
+
+/// Dispatches `load_toolset("skills", op, args)` for Agent Skills progressive disclosure.
+pub fn dispatch_skills_op(
+    skills: &SkillRegistry,
+    activated: &parking_lot::RwLock<BTreeMap<String, String>>,
+    workspace_root: &Path,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    match op {
+        "list" => Ok(json!({
+            "skills": skills.index()
+        })),
+        "activate" | "get" => {
+            let name = required_str(args, &["name", "skill"], "skills")?;
+            let doc = skills.get(name).ok_or_else(|| OmpError::InvalidArgs {
+                tool: "load_toolset".to_string(),
+                message: format!("unknown skill '{name}'"),
+            })?;
+            activated
+                .write()
+                .insert(doc.meta.name.clone(), doc.body.clone());
+            Ok(json!({
+                "activated": true,
+                "name": doc.meta.name,
+                "description": doc.meta.description,
+                "body": doc.body
+            }))
+        }
+        "match" => {
+            let query = required_str(args, &["query", "prompt"], "skills")?;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(3)
+                .clamp(1, 10);
+            let hits: Vec<Value> = skills
+                .match_relevant(query, &[], limit)
+                .into_iter()
+                .map(|doc| {
+                    json!({
+                        "name": doc.meta.name,
+                        "description": doc.meta.description,
+                        "builtin": doc.meta.builtin
+                    })
+                })
+                .collect();
+            Ok(json!({ "matches": hits }))
+        }
+        "context" => {
+            let target = opt_str(args, &["path", "dir"]).map_or_else(
+                || workspace_root.to_path_buf(),
+                |rel| workspace_root.join(rel),
+            );
+            let slices = load_project_context_hierarchy(workspace_root, &target);
+            Ok(json!({ "project_context": slices }))
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!("unknown skills operation '{other}'"),
+        }),
     }
 }

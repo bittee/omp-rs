@@ -34,6 +34,21 @@ pub enum AgentEvent {
     TurnFinished {
         stop_reason: String,
     },
+    SkillActivated {
+        name: String,
+    },
+    AdvisorVerdict {
+        passed: bool,
+        summary: String,
+    },
+    LoopStallDetected {
+        signature: String,
+        repeat_count: usize,
+    },
+    ContextCompacted {
+        removed_turns: usize,
+        summary_bytes: usize,
+    },
     SystemNotice {
         message: String,
     },

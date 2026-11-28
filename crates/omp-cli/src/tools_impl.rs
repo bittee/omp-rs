@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use omp_core::config::{BoatConfig, ModelRole};
 use omp_core::error::{OmpError, Result};
+use omp_core::skills::SkillRegistry;
 use omp_core::tool::{
     ApprovalClass, CoreTool, CoreToolId, ToolContext, ToolOutput, ToolsetSpec,
     frozen_core_tool_definitions, lazy_toolset_catalog, line_hash3,
@@ -75,6 +76,8 @@ pub struct ToolRuntimeState {
     pub browser: Arc<BrowserSessionManager>,
     pub ssh: Arc<SshControlPool>,
     pub plugins: Arc<PluginManager>,
+    pub skills: Arc<SkillRegistry>,
+    pub activated_skills: Arc<RwLock<BTreeMap<String, String>>>,
     pub daemon: Option<Arc<OmpdClient>>,
     memory: Mutex<Option<Arc<MemoryStore>>>,
     subagent_delegate: RwLock<Option<Arc<dyn SubagentLlmDelegate>>>,
@@ -102,6 +105,7 @@ impl ToolRuntimeState {
             }
         })?);
 
+        let skills = Arc::new(SkillRegistry::discover(&ws_root));
         Ok(Self {
             kernel: Arc::new(KernelManager::new(&ws_root)),
             workspace_root: ws_root,
@@ -118,6 +122,8 @@ impl ToolRuntimeState {
             browser: Arc::new(BrowserSessionManager::new()),
             ssh,
             plugins,
+            skills,
+            activated_skills: Arc::new(RwLock::new(BTreeMap::new())),
             daemon: None,
             memory: Mutex::new(None),
             subagent_delegate: RwLock::new(None),
@@ -1092,11 +1098,6 @@ impl LoadToolsetTool {
                 .await?;
                 Ok(Some((res, false)))
             }
-            "memory" => {
-                let store = self.state.memory_store()?;
-                let res = toolsets::dispatch_memory_op(&store, &ctx.session_id, op_name, op_args)?;
-                Ok(Some((res, false)))
-            }
             "mcp" => {
                 let res = toolsets::dispatch_mcp_op(
                     &self.state.mcp,
@@ -1128,11 +1129,38 @@ impl LoadToolsetTool {
                     .await?;
                 Ok(Some((res, false)))
             }
+            _ => self.dispatch_state_toolset_op(ctx, toolset, op_name, op_args),
+        }
+    }
+
+    fn dispatch_state_toolset_op(
+        &self,
+        ctx: &ToolContext,
+        toolset: &str,
+        op_name: &str,
+        op_args: &Value,
+    ) -> Result<Option<(Value, bool)>> {
+        match toolset {
+            "memory" => {
+                let store = self.state.memory_store()?;
+                let res = toolsets::dispatch_memory_op(&store, &ctx.session_id, op_name, op_args)?;
+                Ok(Some((res, false)))
+            }
             "plugin" => {
                 let res =
                     toolsets::dispatch_plugin_op(&self.state.plugins, op_name, op_args, |p| {
                         self.state.resolve_workspace_path(p).map(|(full, _)| full)
                     })?;
+                Ok(Some((res, false)))
+            }
+            "skills" => {
+                let res = toolsets::dispatch_skills_op(
+                    &self.state.skills,
+                    &self.state.activated_skills,
+                    &self.state.workspace_root,
+                    op_name,
+                    op_args,
+                )?;
                 Ok(Some((res, false)))
             }
             _ => Ok(None),
@@ -1209,6 +1237,7 @@ impl CoreTool for LoadToolsetTool {
                         | "ssh"
                         | "docs"
                         | "plugin"
+                        | "skills"
                 )
             {
                 "mounted_in_tail_delta"
@@ -1377,19 +1406,24 @@ fn parse_subagent_role(raw: Option<&str>) -> Result<(ModelRole, WorkflowSpec)> {
     let role = match raw.unwrap_or("explorer") {
         "explorer" => ModelRole::Explorer,
         "coder" => ModelRole::Coder,
+        "fast" => ModelRole::Fast,
         "advisor" => ModelRole::Advisor,
         other => {
             return Err(OmpError::InvalidArgs {
                 tool: "subagent".to_string(),
-                message: format!("invalid role '{other}'; expected explorer, coder, or advisor"),
+                message: format!(
+                    "invalid role '{other}'; expected explorer, fast, coder, or advisor"
+                ),
             });
         }
     };
     let spec = match role {
         ModelRole::Coder => WorkflowSpec::standard_coding_pipeline(),
-        ModelRole::Explorer | ModelRole::Advisor | ModelRole::Router | ModelRole::Compactor => {
-            WorkflowSpec::read_only_audit_pipeline()
-        }
+        ModelRole::Explorer
+        | ModelRole::Fast
+        | ModelRole::Advisor
+        | ModelRole::Router
+        | ModelRole::Compactor => WorkflowSpec::read_only_audit_pipeline(),
     };
     Ok((role, spec))
 }
@@ -1534,7 +1568,11 @@ fn advance_workflow_to_completion(machine: &mut WorkflowMachine, role: ModelRole
             machine.advance(TransitionTrigger::Success, "verification complete")?;
             machine.advance(TransitionTrigger::Approved, "audit passed")?;
         }
-        ModelRole::Explorer | ModelRole::Advisor | ModelRole::Router | ModelRole::Compactor => {
+        ModelRole::Explorer
+        | ModelRole::Fast
+        | ModelRole::Advisor
+        | ModelRole::Router
+        | ModelRole::Compactor => {
             machine.advance(TransitionTrigger::Success, "read-only scan complete")?;
             machine.advance(TransitionTrigger::Approved, "audit approved")?;
         }
