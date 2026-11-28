@@ -50,6 +50,8 @@ pub struct AgentConfig {
     pub forced_role: Option<ModelRole>,
     pub enable_subagent_delegate: bool,
     pub enable_advisor_pre_finish_audit: bool,
+    pub context_window_tokens: usize,
+    pub auto_compact_threshold_pct: usize,
 }
 
 impl AgentConfig {
@@ -104,12 +106,26 @@ impl AgentConfig {
             forced_role: None,
             enable_subagent_delegate: true,
             enable_advisor_pre_finish_audit: true,
+            context_window_tokens: 128_000,
+            auto_compact_threshold_pct: 75,
         }
     }
 
     #[must_use]
     pub const fn with_advisor_pre_finish_audit(mut self, enabled: bool) -> Self {
         self.enable_advisor_pre_finish_audit = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_context_window_tokens(mut self, tokens: usize) -> Self {
+        self.context_window_tokens = tokens;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_auto_compact_threshold_pct(mut self, pct: usize) -> Self {
+        self.auto_compact_threshold_pct = pct;
         self
     }
 
@@ -491,6 +507,9 @@ impl AgentRuntime {
         let mut mutated_files_all = BTreeSet::new();
         let mut turns_executed = 0usize;
         let mut advisor_fix_rounds = 0usize;
+        let mut stall_guard = LoopStallGuard::default();
+        let mut force_advisor_next_turn = false;
+        let mut active_compaction_checkpoint: Option<String> = None;
         let mut final_text = String::new();
         let mut final_stop_reason = "stop".to_string();
 
@@ -499,7 +518,7 @@ impl AgentRuntime {
             session_id: self.session_id.clone(),
         };
 
-        for iteration in 0..self.config.max_tool_iterations {
+        for _iteration in 0..self.config.max_tool_iterations {
             if self.abort_flag.load(Ordering::Acquire) {
                 sink.emit(AgentEvent::TurnFinished {
                     stop_reason: "aborted".to_string(),
@@ -511,21 +530,43 @@ impl AgentRuntime {
             self.turn_counter += 1;
             turns_executed += 1;
             self.sync_mounted_toolsets_into_builder()?;
+            if let Some(cp) = &active_compaction_checkpoint {
+                tail_delta.set_compaction_checkpoint(Some(cp.clone()));
+            }
+            if let Some(new_cp) = self
+                .maybe_auto_compact(
+                    &mut tail_delta,
+                    &mut total_input_tokens,
+                    &mut total_cached_tokens,
+                    &mut total_output_tokens,
+                    sink,
+                )
+                .await?
+            {
+                active_compaction_checkpoint = Some(new_cp);
+            }
             self.prefix_builder.assert_prefix_invariant()?;
 
             let locked_req = self.prefix_builder.build(&tail_delta)?;
             locked_req.assert_prefix_matches(&self.baseline_prefix_blake3)?;
 
+            let forced_override = if force_advisor_next_turn {
+                force_advisor_next_turn = false;
+                self.config.forced_role.or(Some(ModelRole::Advisor))
+            } else {
+                self.config.forced_role
+            };
             let routing_ctx = RoutingContext {
-                phase: Some(if iteration == 0 && self.consecutive_failures == 0 {
-                    TurnPhase::Implementation
-                } else if self.consecutive_failures >= 2 {
-                    TurnPhase::RecoveryAfterFailure
-                } else {
-                    TurnPhase::Implementation
-                }),
+                phase: Some(
+                    if forced_override == Some(ModelRole::Advisor) && self.consecutive_failures > 0
+                    {
+                        TurnPhase::RecoveryAfterFailure
+                    } else {
+                        TurnPhase::Implementation
+                    },
+                ),
                 consecutive_failures: self.consecutive_failures,
-                forced_role: self.config.forced_role,
+                forced_role: forced_override,
                 ..RoutingContext::default()
             };
             let selected_decision = self.router.select_role(&routing_ctx);
@@ -852,10 +893,28 @@ impl AgentRuntime {
                         ordered_outputs.push(out);
                     }
 
-                    if !turn_mutated_files.is_empty() && !self.config.speculative {
+                    // Collect non-hash_edit LSP deltas (hash_edit already captures pre/post delta directly).
+                    {
+                        let pending: Vec<String> = self
+                            .tools
+                            .state()
+                            .pending_lsp_deltas
+                            .lock()
+                            .drain(..)
+                            .collect();
+                        for diag in pending {
+                            tail_delta.push_diagnostic(diag);
+                        }
+                    }
+                    let extra_mutated: Vec<PathBuf> = ordered_outputs
+                        .iter()
+                        .filter(|o| o.tool_name != "hash_edit")
+                        .flat_map(|o| o.mutated_files.iter().cloned())
+                        .collect();
+                    if !extra_mutated.is_empty() && !self.config.speculative {
                         let daemon_summary = if let Some(daemon) = &self.tools.state().daemon {
                             daemon
-                                .batch_diagnostics(turn_mutated_files.clone())
+                                .batch_diagnostics(extra_mutated.clone())
                                 .await
                                 .ok()
                                 .map(|(_items, summary)| summary)
@@ -865,7 +924,7 @@ impl AgentRuntime {
                         let diag_delta = if let Some(summary) = daemon_summary {
                             summary
                         } else {
-                            let abs_paths: Vec<PathBuf> = turn_mutated_files
+                            let abs_paths: Vec<PathBuf> = extra_mutated
                                 .iter()
                                 .map(|rel| self.config.workspace_root.join(rel))
                                 .collect();
@@ -885,7 +944,21 @@ impl AgentRuntime {
                         self.consecutive_failures += 1;
                     } else {
                         self.consecutive_failures = 0;
+                        stall_guard.clear();
                     }
+
+                    let call_args: HashMap<&str, &serde_json::Value> = tool_calls
+                        .iter()
+                        .map(|tc| (tc.call_id.as_str(), &tc.arguments))
+                        .collect();
+                    apply_loop_stall_guard(
+                        &mut stall_guard,
+                        &ordered_outputs,
+                        &call_args,
+                        &mut tail_delta,
+                        &mut force_advisor_next_turn,
+                        sink,
+                    );
 
                     for out in ordered_outputs {
                         let masked_out = self.tools.state().mask_text(&out.content);
@@ -1225,6 +1298,185 @@ Return ONLY either:\n\
             )),
         }
     }
+
+    async fn maybe_auto_compact(
+        &mut self,
+        tail_delta: &mut TailDelta,
+        total_input_tokens: &mut u64,
+        total_cached_tokens: &mut u64,
+        total_output_tokens: &mut u64,
+        sink: &dyn EventSink,
+    ) -> Result<Option<String>> {
+        const KEEP_RECENT_TURNS: usize = 4;
+        let fallback_summary = {
+            let turns = self.prefix_builder.turns();
+            if turns.len() < KEEP_RECENT_TURNS + 2 {
+                return Ok(None);
+            }
+            let threshold_tokens = self
+                .config
+                .context_window_tokens
+                .saturating_mul(self.config.auto_compact_threshold_pct)
+                / 100;
+            if self.prefix_builder.estimate_total_tokens() < threshold_tokens {
+                return Ok(None);
+            }
+            build_deterministic_compaction_summary(&turns[..turns.len() - KEEP_RECENT_TURNS])
+        };
+
+        let fast_summary = self
+            .try_summarize_turns_with_fast(
+                &fallback_summary,
+                total_input_tokens,
+                total_cached_tokens,
+                total_output_tokens,
+                sink,
+            )
+            .await
+            .unwrap_or(fallback_summary);
+        let masked_summary = self.tools.state().mask_text(&fast_summary);
+        let removed_turns = self
+            .prefix_builder
+            .compact_oldest_turns(KEEP_RECENT_TURNS)?;
+        if removed_turns == 0 {
+            return Ok(None);
+        }
+        tail_delta.set_compaction_checkpoint(Some(masked_summary.clone()));
+        sink.emit(AgentEvent::ContextCompacted {
+            removed_turns,
+            summary_bytes: masked_summary.len(),
+        });
+        Ok(Some(masked_summary))
+    }
+
+    async fn try_summarize_turns_with_fast(
+        &mut self,
+        transcript: &str,
+        total_input_tokens: &mut u64,
+        total_cached_tokens: &mut u64,
+        total_output_tokens: &mut u64,
+        sink: &dyn EventSink,
+    ) -> Option<String> {
+        const COMPACT_PROMPT: &str = "Compress these completed agent conversation turns into a crisp checkpoint with keys: \
+GOAL, MODIFIED_FILES, KEY_DECISIONS, VERIFICATION_STATE, REMAINING_WORK.";
+        let mut req_builder = PrefixLockedRequestBuilder::new(COMPACT_PROMPT, "");
+        req_builder.append_user(transcript).ok()?;
+        let req = req_builder.build(&TailDelta::new()).ok()?;
+        let ctx = RoutingContext {
+            forced_role: Some(ModelRole::Fast),
+            prefer_low_latency: true,
+            ..RoutingContext::default()
+        };
+        let (_, outcome) = self
+            .router
+            .stream_turn(&ctx, &req, 768, None, None)
+            .await
+            .ok()?;
+        match outcome {
+            StreamOutcome::Completed { text, usage, .. } => {
+                record_usage_metrics(
+                    sink,
+                    &usage,
+                    total_input_tokens,
+                    total_cached_tokens,
+                    total_output_tokens,
+                );
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            StreamOutcome::TtsrAborted { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LoopStallGuard {
+    counts: HashMap<String, usize>,
+}
+
+impl LoopStallGuard {
+    fn clear(&mut self) {
+        self.counts.clear();
+    }
+
+    fn record_error(
+        &mut self,
+        tool_name: &str,
+        path_hint: &str,
+        error_text: &str,
+    ) -> (String, usize) {
+        let first_line = error_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("unknown-error");
+        let capped = truncate_utf8_bytes(first_line, 120);
+        let digest = blake3::hash(format!("{tool_name}|{path_hint}|{capped}").as_bytes());
+        let sig = digest.to_hex()[..12].to_string();
+        let entry = self.counts.entry(sig.clone()).or_insert(0);
+        *entry += 1;
+        (sig, *entry)
+    }
+}
+
+fn apply_loop_stall_guard(
+    guard: &mut LoopStallGuard,
+    ordered_outputs: &[ToolOutput],
+    args_by_id: &HashMap<&str, &serde_json::Value>,
+    tail_delta: &mut TailDelta,
+    force_advisor_next_turn: &mut bool,
+    sink: &dyn EventSink,
+) {
+    for out in ordered_outputs {
+        if !out.is_error {
+            continue;
+        }
+        let path_hint = args_by_id
+            .get(out.call_id.as_str())
+            .and_then(|v| {
+                v.get("path")
+                    .or_else(|| v.get("file"))
+                    .or_else(|| v.get("command"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("-");
+        let (signature, repeat_count) = guard.record_error(&out.tool_name, path_hint, &out.content);
+        if repeat_count >= 2 {
+            sink.emit(AgentEvent::LoopStallDetected {
+                signature: signature.clone(),
+                repeat_count,
+            });
+            if repeat_count == 2 {
+                tail_delta.push_note(format!(
+                    "LOOP_STALL_GUARD (2x sig {signature}): Repeated failure on `{}` ({path_hint}). \
+Do NOT repeat the same failing call; re-read target lines or change approach.",
+                    out.tool_name
+                ));
+            } else {
+                *force_advisor_next_turn = true;
+                tail_delta.push_note(format!(
+                    "LOOP_STALL_ESCALATION ({repeat_count}x sig {signature}): Escalated next turn to Advisor \
+to diagnose repeated failures on `{}` ({path_hint}).",
+                    out.tool_name
+                ));
+            }
+        }
+    }
+}
+
+fn build_deterministic_compaction_summary(turns: &[omp_llm::TurnMessage]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("COMPACTED_TURNS ({} turns):", turns.len());
+    for (idx, turn) in turns.iter().enumerate() {
+        let preview = truncate_utf8_bytes(turn.content.trim(), 160);
+        if preview.is_empty() && !turn.tool_calls.is_empty() {
+            let names: Vec<&str> = turn.tool_calls.iter().map(|c| c.name.as_str()).collect();
+            let _ = write!(out, "\n- [{idx}] {:?} calls={:?}", turn.role, names);
+        } else {
+            let _ = write!(out, "\n- [{idx}] {:?}: {preview}", turn.role);
+        }
+    }
+    truncate_utf8_bytes(&out, 4096)
 }
 
 fn populate_initial_tail_delta(
@@ -1970,5 +2222,198 @@ mod tests {
             })
             .collect();
         assert_eq!(verdicts, vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn loop_stall_guard_hints_on_second_repeat_and_escalates_advisor_on_third() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("lib.rs"), "pub fn x() -> i32 { 1 }\n").expect("write");
+
+        let bad_edit = r#"{"path":"lib.rs","edits":[{"start_anchor":"1:zzz","replacement":"pub fn x() -> i32 { 2 }"}]}"#;
+        let (base_url, srv) = spawn_sse_server(vec![
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(0, Some("e1"), Some("hash_edit"), bad_edit),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 200, 0, 10)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(0, Some("e2"), Some("hash_edit"), bad_edit),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 300, 180, 10)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(0, Some("e3"), Some("hash_edit"), bad_edit),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 400, 260, 10)),
+                ],
+            },
+            openai_text_script("Advisor diagnosed hash mismatch and stopped.", 500, 340, 12),
+        ])
+        .await;
+
+        let endpoint = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "coder-m".to_string(),
+            base_url: base_url.clone(),
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let mut advisor_ep = endpoint.clone();
+        advisor_ep.model = "advisor-m".to_string();
+        let router = TieredRouter::with_client_configs(
+            ClientConfig::with_api_key(&endpoint, "k"),
+            ClientConfig::with_api_key(&endpoint, "k"),
+            ClientConfig::with_api_key(&advisor_ep, "k"),
+        )
+        .expect("router")
+        .with_advisor_failure_threshold(5);
+
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let mut runtime = AgentRuntime::new(
+            AgentConfig::from_env(temp.path()).with_advisor_pre_finish_audit(false),
+            registry,
+            router,
+        )
+        .expect("rt");
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Fix lib.rs safely", &sink)
+            .await
+            .expect("run_prompt");
+        let bodies = srv.await.expect("srv");
+
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[2].contains("LOOP_STALL_GUARD"));
+        assert!(bodies[3].contains("LOOP_STALL_ESCALATION"));
+        assert!(bodies[3].contains("advisor-m"));
+        assert_eq!(
+            report.final_text,
+            "Advisor diagnosed hash mismatch and stopped."
+        );
+
+        let events = sink.events.lock().expect("events");
+        let repeats: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::LoopStallDetected { repeat_count, .. } => Some(*repeat_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repeats, vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_uses_fast_role_and_keeps_frozen_prefix_invariant() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("app.rs"), "pub fn f() -> i32 { 1 }\n").expect("write");
+
+        let (fast_url, fast_srv) = spawn_sse_server(vec![openai_text_script(
+            "GOAL: inspect app.rs | MODIFIED_FILES: none | REMAINING_WORK: finalize",
+            120,
+            0,
+            18,
+        )])
+        .await;
+
+        let read_arg = r#"{"path":"app.rs"}"#;
+        let (main_url, main_srv) = spawn_sse_server(vec![
+            MockSseScript {
+                chunks: vec![
+                    (0, openai_tool_chunk(0, Some("r1"), Some("read"), read_arg)),
+                    (0, openai_done_chunk("tool_calls", 200, 0, 10)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (0, openai_tool_chunk(0, Some("r2"), Some("read"), read_arg)),
+                    (0, openai_done_chunk("tool_calls", 350, 150, 10)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (0, openai_tool_chunk(0, Some("r3"), Some("read"), read_arg)),
+                    (0, openai_done_chunk("tool_calls", 500, 200, 10)),
+                ],
+            },
+            openai_text_script("Done after compaction.", 260, 180, 9),
+        ])
+        .await;
+
+        let main_ep = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "coder-m".to_string(),
+            base_url: main_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let fast_ep = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "fast-m".to_string(),
+            base_url: fast_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let router = TieredRouter::with_client_configs(
+            ClientConfig::with_api_key(&main_ep, "k"),
+            ClientConfig::with_api_key(&main_ep, "k"),
+            ClientConfig::with_api_key(&main_ep, "k"),
+        )
+        .expect("router")
+        .with_fast_client(ClientConfig::with_api_key(&fast_ep, "k"));
+
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let cfg = AgentConfig::from_env(temp.path())
+            .with_advisor_pre_finish_audit(false)
+            .with_context_window_tokens(220)
+            .with_auto_compact_threshold_pct(50);
+        let mut runtime = AgentRuntime::new(cfg, registry, router).expect("rt");
+        let baseline = runtime.prefix_blake3().to_string();
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Read app.rs repeatedly and summarize", &sink)
+            .await
+            .expect("run_prompt");
+
+        let fast_bodies = fast_srv.await.expect("fast srv");
+        let main_bodies = main_srv.await.expect("main srv");
+        assert_eq!(fast_bodies.len(), 1);
+        assert_eq!(report.prefix_blake3, baseline);
+        assert_eq!(report.final_text, "Done after compaction.");
+        assert!(
+            main_bodies
+                .last()
+                .expect("last body")
+                .contains("<compaction_checkpoint>")
+        );
+
+        let events = sink.events.lock().expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ContextCompacted { removed_turns, .. } if *removed_turns >= 2))
+        );
     }
 }

@@ -78,6 +78,7 @@ pub struct ToolRuntimeState {
     pub plugins: Arc<PluginManager>,
     pub skills: Arc<SkillRegistry>,
     pub activated_skills: Arc<RwLock<BTreeMap<String, String>>>,
+    pub pending_lsp_deltas: Mutex<Vec<String>>,
     pub daemon: Option<Arc<OmpdClient>>,
     memory: Mutex<Option<Arc<MemoryStore>>>,
     subagent_delegate: RwLock<Option<Arc<dyn SubagentLlmDelegate>>>,
@@ -124,6 +125,7 @@ impl ToolRuntimeState {
             plugins,
             skills,
             activated_skills: Arc::new(RwLock::new(BTreeMap::new())),
+            pending_lsp_deltas: Mutex::new(Vec::new()),
             daemon: None,
             memory: Mutex::new(None),
             subagent_delegate: RwLock::new(None),
@@ -471,7 +473,11 @@ impl CoreTool for HashEditTool {
                 }
             }
         } else {
-            let req = FileEditRequest::new(full_path, operations);
+            self.state
+                .lsp
+                .baseline_if_untracked(&self.state.workspace_root, &full_path)
+                .await;
+            let req = FileEditRequest::new(full_path.clone(), operations);
             let opts = BatchEditOptions {
                 mode: CommitMode::Commit,
                 ..BatchEditOptions::default()
@@ -502,11 +508,22 @@ impl CoreTool for HashEditTool {
             }
         }
 
-        let content = if unified_diff.trim().is_empty() {
-            self.state.mask_text(&summary)
+        let lsp_delta_text = if changed && !use_vfs_overlay {
+            collect_post_edit_lsp_delta(&self.state, &rel, &full_path).await
         } else {
-            self.state.mask_text(&format!("{summary}\n{unified_diff}"))
+            String::new()
         };
+
+        let mut raw_content = if unified_diff.trim().is_empty() {
+            summary
+        } else {
+            format!("{summary}\n{unified_diff}")
+        };
+        if !lsp_delta_text.is_empty() {
+            raw_content.push_str("\n--- lsp_diagnostics ---\n");
+            raw_content.push_str(&lsp_delta_text);
+        }
+        let content = self.state.mask_text(&raw_content);
 
         Ok(ToolOutput {
             call_id,
@@ -516,6 +533,32 @@ impl CoreTool for HashEditTool {
             mutated_files: if changed { vec![rel] } else { Vec::new() },
         })
     }
+}
+
+async fn collect_post_edit_lsp_delta(
+    state: &ToolRuntimeState,
+    rel: &Path,
+    full_path: &Path,
+) -> String {
+    let delta = if let Some(daemon) = &state.daemon {
+        daemon
+            .batch_diagnostics(vec![rel.to_path_buf()])
+            .await
+            .ok()
+            .map(|(_items, s)| s)
+            .unwrap_or_default()
+    } else {
+        state
+            .lsp
+            .check_paths(&state.workspace_root, &[full_path.to_path_buf()])
+            .await
+            .format_for_llm()
+    };
+    let masked = state.mask_text(delta.trim());
+    if !masked.is_empty() {
+        state.pending_lsp_deltas.lock().push(masked.clone());
+    }
+    masked
 }
 
 fn parse_hash_edit_operations(args: &Value) -> Result<Vec<FileEditOp>> {

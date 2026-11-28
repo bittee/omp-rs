@@ -723,6 +723,24 @@ impl PrefixLockedRequestBuilder {
         Ok(drop_count)
     }
 
+    /// Fast heuristic token estimate (`~bytes/4`) across frozen prefix and committed turns.
+    pub fn estimate_total_tokens(&self) -> usize {
+        let prefix_bytes = self.prefix.system_prompt().len() + self.prefix.static_repo_map().len();
+        let turn_bytes: usize = self
+            .turns
+            .iter()
+            .map(|t| {
+                let tc_len: usize = t
+                    .tool_calls
+                    .iter()
+                    .map(|c| c.arguments_json.len() + 24)
+                    .sum();
+                t.content.len() + tc_len + 16
+            })
+            .sum();
+        (prefix_bytes + turn_bytes).div_ceil(4)
+    }
+
     /// Lazily mounts a core-catalog toolset into the session tail without touching the frozen prefix.
     pub fn mount_toolset(
         &mut self,

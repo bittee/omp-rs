@@ -156,6 +156,24 @@ impl DiagnosticDelta {
         self.changed.is_empty() && self.cleared.is_empty()
     }
 
+    /// Counts newly introduced or changed diagnostics treated as errors.
+    pub fn new_error_count(&self) -> usize {
+        self.changed
+            .iter()
+            .filter(|rec| {
+                matches!(
+                    rec.diagnostic.severity,
+                    None | Some(DiagnosticSeverity::Error)
+                )
+            })
+            .count()
+    }
+
+    /// Counts previously reported diagnostics resolved by the latest edit.
+    pub fn resolved_count(&self) -> usize {
+        self.cleared.len()
+    }
+
     /// Formats the delta concisely for LLM consumption, returning an empty string when unchanged.
     pub fn format_for_llm(&self) -> String {
         if self.is_empty() {

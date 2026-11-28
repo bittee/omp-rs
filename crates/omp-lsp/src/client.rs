@@ -519,14 +519,31 @@ pub struct BatchDiagnosticsReport {
 }
 
 impl BatchDiagnosticsReport {
+    /// Returns `(new_errors_introduced, resolved_errors)` aggregated across all deltas.
+    pub fn delta_counts(&self) -> (usize, usize) {
+        self.deltas.iter().fold((0, 0), |(new_acc, res_acc), d| {
+            (new_acc + d.new_error_count(), res_acc + d.resolved_count())
+        })
+    }
+
     /// Formats all non-empty diagnostic deltas concisely for LLM prompt injection.
     pub fn format_for_llm(&self) -> String {
-        let parts: Vec<String> = self
-            .deltas
-            .iter()
-            .filter(|d| !d.is_empty())
-            .map(DiagnosticDelta::format_for_llm)
-            .collect();
+        if self.deltas.is_empty() {
+            if self.synced_files > 0 {
+                return "LSP delta: 0 new errors".to_string();
+            }
+            return String::new();
+        }
+        let (new_errors, resolved_errors) = self.delta_counts();
+        let mut parts = vec![format!(
+            "New errors introduced: {new_errors} | Resolved errors: {resolved_errors}"
+        )];
+        parts.extend(
+            self.deltas
+                .iter()
+                .filter(|d| !d.is_empty())
+                .map(DiagnosticDelta::format_for_llm),
+        );
         parts.join("\n")
     }
 }
@@ -566,6 +583,23 @@ impl WriteGatedLsp {
 
     pub fn ledger(&self) -> &Arc<RwLock<DiagnosticsLedger>> {
         &self.ledger
+    }
+
+    /// Records pre-edit diagnostics into [`DiagnosticsLedger`] if `path` has not been opened yet.
+    pub async fn baseline_if_untracked(&self, workspace: &Path, path: &Path) {
+        let Some(spec) = self.pool.spec_for_path(path) else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let uri = path_to_uri(path);
+        let already_opened = self.opened_versions.read().contains_key(&(spec.name, uri));
+        if !already_opened {
+            let _ = self
+                .on_write_batch(workspace, &[WrittenFile::from_path(path)])
+                .await;
+        }
     }
 
     /// Convenience wrapper over [`Self::on_write_batch`] that reads mutated paths from disk.
@@ -862,6 +896,7 @@ mod tests {
             .await;
         assert_eq!(r1.synced_files, 1);
         assert_eq!(r1.deltas.len(), 1);
+        assert!(r1.format_for_llm().contains("New errors introduced: 1"));
         assert_eq!(r1.deltas[0].changed.len(), 1);
         assert_eq!(
             r1.deltas[0].changed[0].diagnostic.code,
@@ -883,6 +918,7 @@ mod tests {
             )
             .await;
         assert_eq!(r2.synced_files, 1);
+        assert_eq!(r2.format_for_llm(), "LSP delta: 0 new errors");
         assert!(
             r2.deltas.is_empty(),
             "unchanged diagnostic must be suppressed"
@@ -899,6 +935,7 @@ mod tests {
             )
             .await;
         assert_eq!(r3.deltas.len(), 1);
+        assert!(r3.format_for_llm().contains("Resolved errors: 1"));
         assert!(r3.deltas[0].changed.is_empty());
         assert_eq!(r3.deltas[0].cleared.len(), 1);
 
