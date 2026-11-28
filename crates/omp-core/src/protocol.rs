@@ -57,17 +57,43 @@ pub enum AgentEvent {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum UiCommand {
-    SubmitPrompt { text: String },
+    SubmitPrompt {
+        text: String,
+    },
     RewindLastTurn,
-    ForkSession { label: Option<String> },
+    ForkSession {
+        label: Option<String>,
+    },
     NewSession,
     CommitVfs,
     DiscardVfs,
     ShowStatus,
-    RecallMemory { query: String },
+    RecallMemory {
+        query: String,
+    },
+    SetModel {
+        model: Option<String>,
+    },
+    SetRole {
+        role: Option<String>,
+    },
+    ManageSkills {
+        action: String,
+        name: Option<String>,
+    },
+    CompactContext,
+    InitProjectGuide {
+        force: bool,
+    },
+    ToggleAudit {
+        enabled: Option<bool>,
+    },
+    SetPermissions {
+        mode: Option<String>,
+    },
     AbortStream,
     Quit,
 }

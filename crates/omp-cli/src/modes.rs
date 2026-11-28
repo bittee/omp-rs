@@ -446,6 +446,10 @@ pub enum ProtocolRequest {
     Status {
         id: Option<Value>,
     },
+    Command {
+        id: Option<Value>,
+        cmd: UiCommand,
+    },
     Shutdown {
         id: Option<Value>,
     },
@@ -479,6 +483,10 @@ pub fn parse_rpc_line(line: &str) -> std::result::Result<ProtocolRequest, String
             UiCommand::RecallMemory { query } => ProtocolRequest::RecallMemory { id: None, query },
             UiCommand::AbortStream => ProtocolRequest::Abort { id: None },
             UiCommand::Quit => ProtocolRequest::Shutdown { id: None },
+            other => ProtocolRequest::Command {
+                id: None,
+                cmd: other,
+            },
         });
     }
     parse_jsonrpc_request(trimmed)
@@ -1009,9 +1017,8 @@ pub fn execute_init_command(workspace_root: &Path, file: &str, force: bool) -> R
         stacks.push("Generic repository");
     }
 
-    let map_rendered = build_repo_map(&RepoMapConfig::new(workspace_root, 1200))
-        .map(|m| m.rendered)
-        .unwrap_or_default();
+    let map_rendered =
+        build_repo_map(&RepoMapConfig::new(workspace_root, 1200)).map_or_default(|m| m.rendered);
 
     let mut content = format!(
         "# Repository Guide (`{filename}`)\n\n\
@@ -1292,6 +1299,16 @@ async fn run_rpc_stdio(
                 runtime.request_abort();
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "aborted": true })))?;
             }
+            Ok(ProtocolRequest::Command { id, cmd }) => {
+                let keep_going = runtime.execute_ui_command(cmd, &sink).await?;
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "ok": true, "continue": keep_going })),
+                )?;
+                if !keep_going {
+                    break;
+                }
+            }
             Ok(ProtocolRequest::Shutdown { id }) => {
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "shutdown": true })))?;
                 break;
@@ -1369,6 +1386,16 @@ async fn run_acp_stdio(agent_cfg: AgentConfig, registry: Arc<CoreToolRegistry>) 
             Ok(ProtocolRequest::RecallMemory { id, query }) => {
                 let hits = runtime.recall_memory_text(&query)?;
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "hits": hits })))?;
+            }
+            Ok(ProtocolRequest::Command { id, cmd }) => {
+                let keep_going = runtime.execute_ui_command(cmd, &sink).await?;
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "ok": true, "continue": keep_going })),
+                )?;
+                if !keep_going {
+                    break;
+                }
             }
             Ok(ProtocolRequest::Shutdown { id }) => {
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &Value::Null))?;

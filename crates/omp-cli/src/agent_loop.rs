@@ -8,6 +8,7 @@ use omp_core::config::{
     CommitAttribution, ModelEndpoint, ModelRole, TieredModelConfig, WireProtocol,
 };
 use omp_core::error::{OmpError, Result};
+use omp_core::permissions::PermissionMode;
 use omp_core::protocol::{AgentEvent, UiCommand};
 use omp_core::session::{SessionStore, TurnRole};
 use omp_core::skills::load_project_context_hierarchy;
@@ -66,9 +67,7 @@ impl AgentConfig {
         if std::env::var(&models.coder.api_key_env)
             .ok()
             .is_none_or(|v| v.trim().is_empty())
-            && std::env::var("OPENAI_API_KEY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
+            && std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
         {
             models.coder.api_key_env = "OPENAI_API_KEY".to_string();
             models.explorer.api_key_env = "OPENAI_API_KEY".to_string();
@@ -308,6 +307,7 @@ pub struct AgentRuntime {
     turn_counter: usize,
     consecutive_failures: usize,
     last_emitted_role: Option<ModelRole>,
+    compaction_checkpoint: Option<String>,
     abort_flag: Arc<AtomicBool>,
     abort_notify: Arc<Notify>,
 }
@@ -389,9 +389,7 @@ impl AgentRuntime {
             precomputed.clone()
         } else {
             let map_cfg = RepoMapConfig::new(&config.workspace_root, 1500);
-            build_repo_map(&map_cfg)
-                .map(|m| m.rendered)
-                .unwrap_or_default()
+            build_repo_map(&map_cfg).map_or_default(|m| m.rendered)
         };
 
         let prefix_builder =
@@ -429,6 +427,7 @@ impl AgentRuntime {
             turn_counter: 0,
             consecutive_failures: 0,
             last_emitted_role: None,
+            compaction_checkpoint: None,
             abort_flag: Arc::new(AtomicBool::new(false)),
             abort_notify: Arc::new(Notify::new()),
         };
@@ -572,7 +571,7 @@ impl AgentRuntime {
         let mut advisor_fix_rounds = 0usize;
         let mut stall_guard = LoopStallGuard::default();
         let mut force_advisor_next_turn = false;
-        let mut active_compaction_checkpoint: Option<String> = None;
+        let mut active_compaction_checkpoint: Option<String> = self.compaction_checkpoint.clone();
         let mut trace = ExecutionTrace::default();
         let mut final_text = String::new();
         let mut final_stop_reason = "stop".to_string();
@@ -1121,6 +1120,7 @@ impl AgentRuntime {
         self.turn_counter = 0;
         self.consecutive_failures = 0;
         self.last_emitted_role = None;
+        self.compaction_checkpoint = None;
         Ok(new_sid)
     }
 
@@ -1137,8 +1137,7 @@ impl AgentRuntime {
                 .batch_diagnostics(committed.clone())
                 .await
                 .ok()
-                .map(|(_items, s)| s)
-                .unwrap_or_default()
+                .map_or_default(|(_items, s)| s)
         } else {
             let abs: Vec<PathBuf> = committed
                 .iter()
@@ -1202,95 +1201,349 @@ impl AgentRuntime {
             .await
             .map_err(|e| OmpError::Session(format!("command recv join error: {e}")))?;
 
-            match cmd {
-                Ok(UiCommand::SubmitPrompt { text }) => {
-                    if let Err(err) = self.run_prompt(&text, sink).await {
-                        sink.emit(AgentEvent::Error {
-                            message: err.to_string(),
-                        });
-                    }
-                }
-                Ok(UiCommand::RewindLastTurn) => match self.rewind_last_turn() {
-                    Ok(rewound) => sink.emit(AgentEvent::SystemNotice {
-                        message: if rewound {
-                            "Rewound to previous turn checkpoint.".to_string()
-                        } else {
-                            "Nothing to rewind.".to_string()
-                        },
-                    }),
-                    Err(err) => sink.emit(AgentEvent::Error {
-                        message: err.to_string(),
-                    }),
-                },
-                Ok(UiCommand::ForkSession { label }) => {
-                    match self.fork_current_session(label.as_deref()) {
-                        Ok(new_sid) => {
-                            let tag = label.as_deref().unwrap_or("branch");
-                            sink.emit(AgentEvent::SystemNotice {
-                                message: format!("Forked session ({tag}) -> {new_sid}"),
-                            });
-                        }
-                        Err(err) => sink.emit(AgentEvent::Error {
-                            message: err.to_string(),
-                        }),
-                    }
-                }
-                Ok(UiCommand::NewSession) => match self.new_fresh_session() {
-                    Ok(new_sid) => sink.emit(AgentEvent::SystemNotice {
-                        message: format!("Started fresh session: {new_sid}"),
-                    }),
-                    Err(err) => sink.emit(AgentEvent::Error {
-                        message: err.to_string(),
-                    }),
-                },
-                Ok(UiCommand::CommitVfs) => match self.commit_speculative_vfs().await {
-                    Ok(rep) => sink.emit(AgentEvent::SystemNotice {
-                        message: format!("Committed VFS: {rep}"),
-                    }),
-                    Err(err) => sink.emit(AgentEvent::Error {
-                        message: err.to_string(),
-                    }),
-                },
-                Ok(UiCommand::DiscardVfs) => {
-                    let paths = self.discard_speculative_vfs();
-                    sink.emit(AgentEvent::SystemNotice {
-                        message: format!("Discarded {} staged file(s).", paths.len()),
-                    });
-                }
-                Ok(UiCommand::ShowStatus) => {
-                    sink.emit(AgentEvent::SystemNotice {
-                        message: self.status_summary(),
-                    });
-                }
-                Ok(UiCommand::RecallMemory { query }) => match self.recall_memory_text(&query) {
-                    Ok(hits) => {
-                        let summary = if hits.is_empty() {
-                            format!("No memory hits for '{query}'.")
-                        } else {
-                            hits.iter()
-                                .map(|h| {
-                                    format!(
-                                        "- [{}] {}",
-                                        h.record.title.as_deref().unwrap_or("memory"),
-                                        h.record.content
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        };
-                        sink.emit(AgentEvent::SystemNotice { message: summary });
-                    }
-                    Err(err) => sink.emit(AgentEvent::Error {
-                        message: err.to_string(),
-                    }),
-                },
-                Ok(UiCommand::AbortStream) => {
-                    self.request_abort();
-                }
-                Ok(UiCommand::Quit) | Err(_) => break,
+            let Ok(ui_cmd) = cmd else {
+                break;
+            };
+            if !self.execute_ui_command(ui_cmd, sink).await? {
+                break;
             }
         }
         Ok(())
+    }
+
+    /// Executes a single [`UiCommand`] and returns `Ok(false)` when the runtime should exit.
+    pub async fn execute_ui_command(
+        &mut self,
+        cmd: UiCommand,
+        sink: &dyn EventSink,
+    ) -> Result<bool> {
+        match cmd {
+            UiCommand::SubmitPrompt { text } => {
+                if let Err(err) = self.run_prompt(&text, sink).await {
+                    sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+            UiCommand::RewindLastTurn => match self.rewind_last_turn() {
+                Ok(rewound) => sink.emit(AgentEvent::SystemNotice {
+                    message: if rewound {
+                        "Rewound to previous turn checkpoint.".to_string()
+                    } else {
+                        "Nothing to rewind.".to_string()
+                    },
+                }),
+                Err(err) => sink.emit(AgentEvent::Error {
+                    message: err.to_string(),
+                }),
+            },
+            UiCommand::ForkSession { label } => match self.fork_current_session(label.as_deref()) {
+                Ok(new_sid) => {
+                    let tag = label.as_deref().unwrap_or("branch");
+                    sink.emit(AgentEvent::SystemNotice {
+                        message: format!("Forked session ({tag}) -> {new_sid}"),
+                    });
+                }
+                Err(err) => sink.emit(AgentEvent::Error {
+                    message: err.to_string(),
+                }),
+            },
+            UiCommand::NewSession => match self.new_fresh_session() {
+                Ok(new_sid) => sink.emit(AgentEvent::SystemNotice {
+                    message: format!("Started fresh session: {new_sid}"),
+                }),
+                Err(err) => sink.emit(AgentEvent::Error {
+                    message: err.to_string(),
+                }),
+            },
+            UiCommand::CommitVfs => match self.commit_speculative_vfs().await {
+                Ok(rep) => sink.emit(AgentEvent::SystemNotice {
+                    message: format!("Committed VFS: {rep}"),
+                }),
+                Err(err) => sink.emit(AgentEvent::Error {
+                    message: err.to_string(),
+                }),
+            },
+            UiCommand::DiscardVfs => {
+                let paths = self.discard_speculative_vfs();
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!("Discarded {} staged file(s).", paths.len()),
+                });
+            }
+            UiCommand::ShowStatus => {
+                sink.emit(AgentEvent::SystemNotice {
+                    message: self.status_summary(),
+                });
+            }
+            UiCommand::RecallMemory { query } => self.handle_recall_memory_command(&query, sink),
+            UiCommand::SetModel { model } => self.handle_set_model_command(model.as_deref(), sink),
+            UiCommand::SetRole { role } => self.handle_set_role_command(role.as_deref(), sink),
+            UiCommand::ManageSkills { action, name } => {
+                self.handle_manage_skills_command(&action, name.as_deref(), sink);
+            }
+            UiCommand::CompactContext => self.handle_compact_command(sink),
+            UiCommand::InitProjectGuide { force } => {
+                match crate::modes::execute_init_command(
+                    &self.config.workspace_root,
+                    "AGENTS.md",
+                    force,
+                ) {
+                    Ok(path) => sink.emit(AgentEvent::SystemNotice {
+                        message: format!("Generated project context guide: {}", path.display()),
+                    }),
+                    Err(err) => sink.emit(AgentEvent::SystemNotice {
+                        message: err.to_string(),
+                    }),
+                }
+            }
+            UiCommand::ToggleAudit { enabled } => {
+                let next = enabled.unwrap_or(!self.config.enable_advisor_pre_finish_audit);
+                self.config.enable_advisor_pre_finish_audit = next;
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!(
+                        "Advisor pre-finish audit: {}",
+                        if next { "ON" } else { "OFF" }
+                    ),
+                });
+            }
+            UiCommand::SetPermissions { mode } => {
+                self.handle_permissions_command(mode.as_deref(), sink);
+            }
+            UiCommand::AbortStream => self.request_abort(),
+            UiCommand::Quit => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn handle_recall_memory_command(&self, query: &str, sink: &dyn EventSink) {
+        match self.recall_memory_text(query) {
+            Ok(hits) => {
+                let summary = if hits.is_empty() {
+                    format!("No memory hits for '{query}'.")
+                } else {
+                    hits.iter()
+                        .map(|h| {
+                            format!(
+                                "- [{}] {}",
+                                h.record.title.as_deref().unwrap_or("memory"),
+                                h.record.content
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                sink.emit(AgentEvent::SystemNotice { message: summary });
+            }
+            Err(err) => sink.emit(AgentEvent::Error {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn handle_set_model_command(&mut self, model: Option<&str>, sink: &dyn EventSink) {
+        let Some(name) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            let fast = self
+                .config
+                .models
+                .fast
+                .as_ref()
+                .map_or("auto (explorer)", |ep| ep.model.as_str());
+            sink.emit(AgentEvent::SystemNotice {
+                message: format!(
+                    "Active models — coder: {} ({}), explorer: {}, advisor: {}, fast: {}.\nSwitch with: /model <name> (e.g. gpt-5.2-codex, claude-sonnet-4-5, claude-opus-4-6, gemini-2.5-pro, deepseek-chat)",
+                    self.config.models.coder.model,
+                    self.config.models.coder.provider,
+                    self.config.models.explorer.model,
+                    self.config.models.advisor.model,
+                    fast
+                ),
+            });
+            return;
+        };
+
+        let mut updated_models = self.config.models.clone();
+        apply_model_override(&mut updated_models.coder, name);
+        match TieredRouter::from_config(&updated_models) {
+            Ok(new_router) => {
+                self.config.models = updated_models;
+                self.config.model_override = Some(name.to_string());
+                self.router = new_router;
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!(
+                        "Switched coder model -> {} ({} / {})",
+                        self.config.models.coder.model,
+                        self.config.models.coder.provider,
+                        self.config.models.coder.api_key_env
+                    ),
+                });
+            }
+            Err(err) => sink.emit(AgentEvent::Error {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn handle_set_role_command(&mut self, role: Option<&str>, sink: &dyn EventSink) {
+        let Some(raw) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+            let cur = self.config.forced_role.map_or_else(
+                || "auto".to_string(),
+                |r| format!("{r:?}").to_ascii_lowercase(),
+            );
+            sink.emit(AgentEvent::SystemNotice {
+                message: format!(
+                    "Role routing: {cur}. Usage: /role [auto|explorer|fast|coder|advisor]"
+                ),
+            });
+            return;
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "auto" | "reset" | "default" => {
+                self.config.forced_role = None;
+                self.last_emitted_role = Some(ModelRole::Coder);
+                sink.emit(AgentEvent::RoleChanged {
+                    role: ModelRole::Coder,
+                });
+                sink.emit(AgentEvent::SystemNotice {
+                    message: "Role routing reset to auto.".to_string(),
+                });
+            }
+            "explorer" => self.apply_forced_role(ModelRole::Explorer, sink),
+            "fast" => self.apply_forced_role(ModelRole::Fast, sink),
+            "coder" => self.apply_forced_role(ModelRole::Coder, sink),
+            "advisor" => self.apply_forced_role(ModelRole::Advisor, sink),
+            _ => sink.emit(AgentEvent::SystemNotice {
+                message: format!(
+                    "Unknown role '{raw}'. Expected: auto, explorer, fast, coder, or advisor."
+                ),
+            }),
+        }
+    }
+
+    fn apply_forced_role(&mut self, role: ModelRole, sink: &dyn EventSink) {
+        self.config.forced_role = Some(role);
+        self.last_emitted_role = Some(role);
+        sink.emit(AgentEvent::RoleChanged { role });
+        sink.emit(AgentEvent::SystemNotice {
+            message: format!("Forced active role -> {role:?}"),
+        });
+    }
+
+    fn handle_manage_skills_command(
+        &mut self,
+        action: &str,
+        name: Option<&str>,
+        sink: &dyn EventSink,
+    ) {
+        if action.eq_ignore_ascii_case("activate") {
+            let Some(skill_name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+                sink.emit(AgentEvent::SystemNotice {
+                    message: "Usage: /skills activate <name>".to_string(),
+                });
+                return;
+            };
+            let Some(doc) = self.tools.state().skills.get(skill_name) else {
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!(
+                        "Skill '{skill_name}' not found. Run /skills to list all discovered skills."
+                    ),
+                });
+                return;
+            };
+            self.tools
+                .state()
+                .activated_skills
+                .write()
+                .insert(doc.meta.name.clone(), doc.body.clone());
+            sink.emit(AgentEvent::SkillActivated {
+                name: doc.meta.name.clone(),
+            });
+            return;
+        }
+
+        let index = self.tools.state().skills.index();
+        let active = self.tools.state().activated_skills.read();
+        let mut lines = vec![format!("Discovered skills ({}):", index.len())];
+        for entry in index {
+            let marker = if active.contains_key(&entry.name) {
+                " [active]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  - {}{}: {}",
+                entry.name, marker, entry.description
+            ));
+        }
+        lines.push("Activate with: /skills activate <name>".to_string());
+        sink.emit(AgentEvent::SystemNotice {
+            message: lines.join("\n"),
+        });
+    }
+
+    fn handle_compact_command(&mut self, sink: &dyn EventSink) {
+        const KEEP_RECENT_TURNS: usize = 2;
+        let turns_len = self.prefix_builder.turns().len();
+        if turns_len <= KEEP_RECENT_TURNS {
+            sink.emit(AgentEvent::SystemNotice {
+                message: format!(
+                    "Nothing to compact yet ({turns_len} turn(s) in buffer; keeps {KEEP_RECENT_TURNS} most recent)."
+                ),
+            });
+            return;
+        }
+        let summary = build_deterministic_compaction_summary(
+            &self.prefix_builder.turns()[..turns_len - KEEP_RECENT_TURNS],
+        );
+        let masked = self.tools.state().mask_text(&summary);
+        match self.prefix_builder.compact_oldest_turns(KEEP_RECENT_TURNS) {
+            Ok(removed_turns) if removed_turns > 0 => {
+                self.compaction_checkpoint = Some(masked.clone());
+                sink.emit(AgentEvent::ContextCompacted {
+                    removed_turns,
+                    summary_bytes: masked.len(),
+                });
+            }
+            Ok(_) => sink.emit(AgentEvent::SystemNotice {
+                message: "No turns were compacted.".to_string(),
+            }),
+            Err(err) => sink.emit(AgentEvent::Error {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn handle_permissions_command(&mut self, mode: Option<&str>, sink: &dyn EventSink) {
+        let mut guard = self.tools.state().permissions.write();
+        match mode.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => {
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!(
+                        "Permissions mode: {:?} (usage: /permissions [interactive|non-interactive])",
+                        guard.mode
+                    ),
+                });
+            }
+            Some("interactive" | "i") => {
+                guard.mode = PermissionMode::Interactive;
+                sink.emit(AgentEvent::SystemNotice {
+                    message: "Switched permissions mode -> Interactive".to_string(),
+                });
+            }
+            Some("non-interactive" | "non_interactive" | "noninteractive" | "strict") => {
+                guard.mode = PermissionMode::NonInteractive;
+                sink.emit(AgentEvent::SystemNotice {
+                    message: "Switched permissions mode -> NonInteractive (fail-closed)"
+                        .to_string(),
+                });
+            }
+            Some(other) => {
+                sink.emit(AgentEvent::SystemNotice {
+                    message: format!(
+                        "Unknown permissions mode '{other}'. Expected: interactive or non-interactive."
+                    ),
+                });
+            }
+        }
     }
 
     fn sync_mounted_toolsets_into_builder(&mut self) -> Result<()> {
@@ -2498,5 +2751,99 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, AgentEvent::ContextCompacted { removed_turns, .. } if *removed_turns >= 2))
         );
+    }
+
+    #[tokio::test]
+    async fn ui_commands_switch_model_role_skills_audit_permissions_and_compact() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let cfg = AgentConfig::from_env(temp.path());
+        let mut runtime = AgentRuntime::with_default_router(cfg, registry).expect("rt");
+        let sink = CollectSink::default();
+
+        runtime
+            .execute_ui_command(
+                UiCommand::SetModel {
+                    model: Some("claude-sonnet-4-5".to_string()),
+                },
+                &sink,
+            )
+            .await
+            .expect("set model");
+        assert_eq!(runtime.config.models.coder.model, "claude-sonnet-4-5");
+        assert_eq!(runtime.config.models.coder.provider, "anthropic");
+
+        runtime
+            .execute_ui_command(
+                UiCommand::SetRole {
+                    role: Some("advisor".to_string()),
+                },
+                &sink,
+            )
+            .await
+            .expect("set role");
+        assert_eq!(runtime.config.forced_role, Some(ModelRole::Advisor));
+
+        runtime
+            .execute_ui_command(
+                UiCommand::ManageSkills {
+                    action: "activate".to_string(),
+                    name: Some("omp-configure".to_string()),
+                },
+                &sink,
+            )
+            .await
+            .expect("activate skill");
+        assert!(
+            runtime
+                .tools
+                .state()
+                .activated_skills
+                .read()
+                .contains_key("omp-configure")
+        );
+
+        runtime
+            .execute_ui_command(
+                UiCommand::ToggleAudit {
+                    enabled: Some(false),
+                },
+                &sink,
+            )
+            .await
+            .expect("toggle audit");
+        assert!(!runtime.config.enable_advisor_pre_finish_audit);
+
+        runtime
+            .execute_ui_command(
+                UiCommand::SetPermissions {
+                    mode: Some("non-interactive".to_string()),
+                },
+                &sink,
+            )
+            .await
+            .expect("set permissions");
+        assert_eq!(
+            runtime.tools.state().permissions.read().mode,
+            PermissionMode::NonInteractive
+        );
+
+        for i in 0..4 {
+            runtime
+                .prefix_builder
+                .append_user(format!("turn {i}"))
+                .expect("append");
+        }
+        runtime
+            .execute_ui_command(UiCommand::CompactContext, &sink)
+            .await
+            .expect("compact");
+        assert_eq!(runtime.prefix_builder.turns().len(), 2);
+        assert!(runtime.compaction_checkpoint.is_some());
     }
 }

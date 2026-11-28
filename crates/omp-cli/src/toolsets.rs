@@ -118,12 +118,11 @@ where
     let env = args
         .get("env")
         .and_then(Value::as_object)
-        .map(|obj| {
+        .map_or_default(|obj| {
             obj.iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                 .collect::<BTreeMap<String, String>>()
-        })
-        .unwrap_or_default();
+        });
     let stop_on_entry = args
         .get("stop_on_entry")
         .and_then(Value::as_bool)
@@ -847,13 +846,12 @@ fn required_str<'a>(args: &'a Value, keys: &[&str], provider: &str) -> Result<&'
 fn opt_string_vec(args: &Value, key: &str) -> Vec<String> {
     args.get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn map_lsp_err(err: &omp_lsp::LspError) -> OmpError {

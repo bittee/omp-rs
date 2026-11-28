@@ -457,12 +457,134 @@ pub struct TuiState {
     turn_finished_at: Option<Instant>,
     stream_chars_this_turn: usize,
     pending_desktop_notification: Option<String>,
+    slash_selected_idx: usize,
 }
+
+/// Metadata entry for interactive TUI slash command discovery and Tab completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+    pub takes_arg: bool,
+}
+
+/// Complete catalog of built-in interactive `omp` TUI slash commands.
+pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "/model",
+        usage: "/model [name]",
+        summary: "Show tier models or switch active coder model",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/role",
+        usage: "/role [auto|explorer|fast|coder|advisor]",
+        summary: "Override or reset active model routing role",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/skills",
+        usage: "/skills [activate <name>]",
+        summary: "List discovered SKILL.md skills or activate one",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/init",
+        usage: "/init [--force]",
+        summary: "Analyze repo and generate AGENTS.md context guide",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/compact",
+        usage: "/compact",
+        summary: "Compact older conversation turns via Fast role",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/audit",
+        usage: "/audit [on|off]",
+        summary: "Show or toggle Advisor pre-finish diff audit",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/permissions",
+        usage: "/permissions [interactive|non-interactive]",
+        summary: "Inspect or switch shell AST permission mode",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/status",
+        usage: "/status",
+        summary: "Show session, prefix Blake3, VFS, and mounted toolsets",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/memory",
+        usage: "/memory <query>",
+        summary: "Search hybrid FTS5 + vector session memory",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/rewind",
+        usage: "/rewind",
+        summary: "Rewind session and CoW VFS to previous turn checkpoint",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/fork",
+        usage: "/fork [label]",
+        summary: "Branch SQLite session preserving immutable KV prefix",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/commit",
+        usage: "/commit",
+        summary: "Flush SpeculativeVfs changes to disk + LSP delta check",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/discard",
+        usage: "/discard",
+        summary: "Discard uncommitted SpeculativeVfs changes",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/new",
+        usage: "/new",
+        summary: "Start fresh session sharing locked KV prefix",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/help",
+        usage: "/help",
+        summary: "Show all slash commands and shortcuts",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/abort",
+        usage: "/abort",
+        summary: "Cancel active streaming response",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/quit",
+        usage: "/quit",
+        summary: "Exit omp cleanly",
+        takes_arg: false,
+    },
+];
 
 impl Default for TuiState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+enum SlashParse {
+    Prompt,
+    HandledLocal,
+    Emit(UiCommand),
 }
 
 impl TuiState {
@@ -486,7 +608,26 @@ impl TuiState {
             turn_finished_at: None,
             stream_chars_this_turn: 0,
             pending_desktop_notification: None,
+            slash_selected_idx: 0,
         }
+    }
+
+    /// Matching built-in slash commands when input begins with `/` and has no arguments yet.
+    pub fn slash_suggestions(&self) -> Vec<&'static SlashCommandSpec> {
+        let trimmed = self.input.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains(' ') {
+            return Vec::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        SLASH_COMMANDS
+            .iter()
+            .filter(|spec| spec.name.starts_with(&lower))
+            .collect()
+    }
+
+    /// Currently highlighted suggestion index inside [`Self::slash_suggestions`].
+    pub const fn slash_selected_index(&self) -> usize {
+        self.slash_selected_idx
     }
 
     /// Consumes and clears any queued desktop notification triggered by `TurnFinished`.
@@ -944,7 +1085,11 @@ impl TuiState {
                     || self.tool_pills.iter().any(|p| p.status.is_active());
                 can_abort.then_some(UiCommand::AbortStream)
             }
-            KeyCode::Enter => self.submit_input(),
+            KeyCode::Enter => self.handle_enter_key(),
+            KeyCode::Tab => {
+                self.autocomplete_selected_slash_command();
+                None
+            }
             KeyCode::Char(c) => {
                 self.insert_char(c);
                 None
@@ -982,11 +1127,19 @@ impl TuiState {
                 None
             }
             KeyCode::Up => {
-                self.scroll_up(1);
+                if self.slash_suggestions().is_empty() {
+                    self.scroll_up(1);
+                } else {
+                    self.move_slash_selection(-1);
+                }
                 None
             }
             KeyCode::Down => {
-                self.scroll_down(1);
+                if self.slash_suggestions().is_empty() {
+                    self.scroll_down(1);
+                } else {
+                    self.move_slash_selection(1);
+                }
                 None
             }
             _ => None,
@@ -1088,67 +1241,209 @@ impl TuiState {
         frame_interval
     }
 
+    fn handle_enter_key(&mut self) -> Option<UiCommand> {
+        let suggestions = self.slash_suggestions();
+        let trimmed = self.input.trim();
+        if !suggestions.is_empty()
+            && !suggestions
+                .iter()
+                .any(|spec| spec.name.eq_ignore_ascii_case(trimmed))
+        {
+            let idx = self.slash_selected_idx.min(suggestions.len() - 1);
+            let spec = suggestions[idx];
+            if spec.takes_arg {
+                self.autocomplete_selected_slash_command();
+                return None;
+            }
+            self.input = spec.name.to_string();
+            self.cursor_byte = self.input.len();
+            self.slash_selected_idx = 0;
+        }
+        self.submit_input()
+    }
+
+    fn move_slash_selection(&mut self, delta: isize) {
+        let count = self.slash_suggestions().len();
+        if count == 0 {
+            self.slash_selected_idx = 0;
+            return;
+        }
+        let current = self.slash_selected_idx.min(count - 1);
+        let next = if delta < 0 {
+            current.checked_sub(1).unwrap_or(count - 1)
+        } else {
+            (current + 1) % count
+        };
+        if self.slash_selected_idx != next {
+            self.slash_selected_idx = next;
+            self.bump_generation();
+        }
+    }
+
+    fn autocomplete_selected_slash_command(&mut self) {
+        let suggestions = self.slash_suggestions();
+        if suggestions.is_empty() {
+            return;
+        }
+        let idx = self.slash_selected_idx.min(suggestions.len() - 1);
+        let spec = suggestions[idx];
+        self.input = if spec.takes_arg {
+            format!("{} ", spec.name)
+        } else {
+            spec.name.to_string()
+        };
+        self.cursor_byte = self.input.len();
+        self.slash_selected_idx = 0;
+        self.bump_generation();
+    }
+
     fn submit_input(&mut self) -> Option<UiCommand> {
         let trimmed = self.input.trim().to_string();
         self.input.clear();
         self.cursor_byte = 0;
+        self.slash_selected_idx = 0;
         self.bump_generation();
 
         if trimmed.is_empty() {
             return None;
         }
 
-        match trimmed.as_str() {
+        match self.try_parse_slash_command(&trimmed) {
+            SlashParse::Emit(cmd) => Some(cmd),
+            SlashParse::HandledLocal => None,
+            SlashParse::Prompt => {
+                self.push_user_message(trimmed.clone());
+                Some(UiCommand::SubmitPrompt { text: trimmed })
+            }
+        }
+    }
+
+    fn try_parse_slash_command(&mut self, trimmed: &str) -> SlashParse {
+        if !trimmed.starts_with('/') {
+            return SlashParse::Prompt;
+        }
+        let (head_raw, rest_raw) = match trimmed.split_once(char::is_whitespace) {
+            Some((h, r)) => (h, r.trim()),
+            None => (trimmed, ""),
+        };
+        let head = head_raw.to_ascii_lowercase();
+        let arg = (!rest_raw.is_empty()).then(|| rest_raw.to_string());
+
+        match head.as_str() {
             "/quit" | "/exit" => {
                 self.should_quit = true;
-                Some(UiCommand::Quit)
+                SlashParse::Emit(UiCommand::Quit)
             }
             "/rewind" => {
                 self.push_system_message("Requested rewind to previous turn.");
-                Some(UiCommand::RewindLastTurn)
+                SlashParse::Emit(UiCommand::RewindLastTurn)
             }
-            "/abort" => Some(UiCommand::AbortStream),
+            "/abort" => SlashParse::Emit(UiCommand::AbortStream),
             "/commit" => {
                 self.push_system_message("Requested speculative VFS commit to disk.");
-                Some(UiCommand::CommitVfs)
+                SlashParse::Emit(UiCommand::CommitVfs)
             }
             "/discard" => {
                 self.push_system_message("Requested discard of uncommitted speculative edits.");
-                Some(UiCommand::DiscardVfs)
+                SlashParse::Emit(UiCommand::DiscardVfs)
             }
-            "/status" => Some(UiCommand::ShowStatus),
+            "/status" => SlashParse::Emit(UiCommand::ShowStatus),
             "/new" | "/clear" => {
                 self.push_system_message("Starting fresh session...");
-                Some(UiCommand::NewSession)
+                SlashParse::Emit(UiCommand::NewSession)
+            }
+            "/compact" => {
+                self.push_system_message("Compacting older conversation turns...");
+                SlashParse::Emit(UiCommand::CompactContext)
             }
             "/help" => {
-                self.push_system_message(
-                    "Commands: /help, /status, /rewind, /fork [label], /new, /commit, /discard, /memory <query>, /abort, /quit",
-                );
-                None
+                let mut lines = vec!["Built-in slash commands:".to_string()];
+                for spec in SLASH_COMMANDS {
+                    lines.push(format!("  {:<42} {}", spec.usage, spec.summary));
+                }
+                self.push_system_message(lines.join("\n"));
+                SlashParse::HandledLocal
             }
-            cmd if cmd == "/fork" || cmd.starts_with("/fork ") => {
-                let raw_label = cmd.strip_prefix("/fork").unwrap_or("").trim();
-                let label = if raw_label.is_empty() {
-                    None
-                } else {
-                    Some(raw_label.to_string())
-                };
+            "/model" => {
+                if let Some(ref model_name) = arg {
+                    self.active_model.clone_from(model_name);
+                }
+                SlashParse::Emit(UiCommand::SetModel { model: arg })
+            }
+            "/role" => SlashParse::Emit(UiCommand::SetRole { role: arg }),
+            "/skills" => self.parse_skills_slash(rest_raw),
+            "/init" => {
+                let force = rest_raw
+                    .split_whitespace()
+                    .any(|flag| flag == "--force" || flag == "-f");
+                SlashParse::Emit(UiCommand::InitProjectGuide { force })
+            }
+            "/audit" => self.parse_audit_slash(rest_raw),
+            "/permissions" => SlashParse::Emit(UiCommand::SetPermissions { mode: arg }),
+            "/fork" => {
                 self.push_system_message("Forking session branch...");
-                Some(UiCommand::ForkSession { label })
+                SlashParse::Emit(UiCommand::ForkSession { label: arg })
             }
-            cmd if cmd == "/memory" || cmd.starts_with("/memory ") => {
-                let query = cmd.strip_prefix("/memory").unwrap_or("").trim().to_string();
-                if query.is_empty() {
+            "/memory" => arg.map_or_else(
+                || {
                     self.push_system_message("Usage: /memory <search query>");
-                    None
+                    SlashParse::HandledLocal
+                },
+                |query| SlashParse::Emit(UiCommand::RecallMemory { query }),
+            ),
+            _ if !head_raw[1..].contains('/') => {
+                self.push_system_message(format!(
+                    "Unknown command '{head_raw}'. Type /help or type '/' + Tab for suggestions."
+                ));
+                SlashParse::HandledLocal
+            }
+            _ => SlashParse::Prompt,
+        }
+    }
+
+    fn parse_skills_slash(&mut self, rest_raw: &str) -> SlashParse {
+        match rest_raw.split_once(char::is_whitespace) {
+            Some((sub, name)) if sub.eq_ignore_ascii_case("activate") => {
+                let trimmed_name = name.trim();
+                if trimmed_name.is_empty() {
+                    self.push_system_message("Usage: /skills [activate <name>]");
+                    SlashParse::HandledLocal
                 } else {
-                    Some(UiCommand::RecallMemory { query })
+                    SlashParse::Emit(UiCommand::ManageSkills {
+                        action: "activate".to_string(),
+                        name: Some(trimmed_name.to_string()),
+                    })
                 }
             }
+            _ if rest_raw.is_empty() || rest_raw.eq_ignore_ascii_case("list") => {
+                SlashParse::Emit(UiCommand::ManageSkills {
+                    action: "list".to_string(),
+                    name: None,
+                })
+            }
+            _ if rest_raw.eq_ignore_ascii_case("activate") => {
+                self.push_system_message("Usage: /skills activate <name>");
+                SlashParse::HandledLocal
+            }
+            _ => SlashParse::Emit(UiCommand::ManageSkills {
+                action: "activate".to_string(),
+                name: Some(rest_raw.to_string()),
+            }),
+        }
+    }
+
+    fn parse_audit_slash(&mut self, rest_raw: &str) -> SlashParse {
+        match rest_raw.to_ascii_lowercase().as_str() {
+            "" => SlashParse::Emit(UiCommand::ToggleAudit { enabled: None }),
+            "on" | "true" | "enable" | "enabled" => SlashParse::Emit(UiCommand::ToggleAudit {
+                enabled: Some(true),
+            }),
+            "off" | "false" | "disable" | "disabled" => SlashParse::Emit(UiCommand::ToggleAudit {
+                enabled: Some(false),
+            }),
             _ => {
-                self.push_user_message(trimmed.clone());
-                Some(UiCommand::SubmitPrompt { text: trimmed })
+                self.push_system_message("Usage: /audit [on|off]");
+                SlashParse::HandledLocal
             }
         }
     }
@@ -1156,6 +1451,7 @@ impl TuiState {
     fn insert_char(&mut self, ch: char) {
         self.input.insert(self.cursor_byte, ch);
         self.cursor_byte += ch.len_utf8();
+        self.slash_selected_idx = 0;
         self.bump_generation();
     }
 
@@ -1166,6 +1462,7 @@ impl TuiState {
         if let Some((prev_idx, _)) = self.input[..self.cursor_byte].char_indices().next_back() {
             self.input.remove(prev_idx);
             self.cursor_byte = prev_idx;
+            self.slash_selected_idx = 0;
             self.bump_generation();
         }
     }
@@ -1458,5 +1755,91 @@ mod tests {
             entry,
             TranscriptEntry::System { message } if message == "VFS committed"
         )));
+    }
+
+    #[test]
+    fn slash_command_suggestions_tab_autocomplete_and_new_commands_work() {
+        let mut state = TuiState::new();
+        for ch in "/m".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let matches = state.slash_suggestions();
+        assert_eq!(
+            matches.iter().map(|s| s.name).collect::<Vec<_>>(),
+            vec!["/model", "/memory"]
+        );
+        assert_eq!(state.slash_selected_index(), 0);
+
+        state.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.slash_selected_index(), 1);
+        state.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.slash_selected_index(), 0);
+
+        // Tab completes `/model ` so the user can type a model name.
+        state.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.input, "/model ");
+        assert_eq!(state.slash_suggestions().len(), 0);
+
+        for ch in "claude-sonnet-4-5".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let cmd = state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            cmd,
+            Some(UiCommand::SetModel { model: Some(ref m) }) if m == "claude-sonnet-4-5"
+        ));
+        assert_eq!(state.active_model, "claude-sonnet-4-5");
+
+        // Partial prefix + Enter autocompletes when takes_arg, or executes when no arg needed.
+        for ch in "/role advisor".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::SetRole { role: Some(ref r) }) if r == "advisor"
+        ));
+
+        for ch in "/skills activate omp-configure".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::ManageSkills { ref action, name: Some(ref n) })
+                if action == "activate" && n == "omp-configure"
+        ));
+
+        for ch in "/compact".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::CompactContext)
+        ));
+
+        for ch in "/init --force".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::InitProjectGuide { force: true })
+        ));
+
+        for ch in "/audit off".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::ToggleAudit {
+                enabled: Some(false)
+            })
+        ));
+
+        for ch in "/permissions non-interactive".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::SetPermissions { mode: Some(ref m) }) if m == "non-interactive"
+        ));
     }
 }

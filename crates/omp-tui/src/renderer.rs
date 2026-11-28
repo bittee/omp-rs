@@ -6,7 +6,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 use crate::state::{
@@ -320,6 +320,7 @@ impl TuiRenderer {
         render_transcript(frame, chunks[1], state);
         render_status_strip(frame, chunks[2], state);
         render_input_bar(frame, chunks[3], state);
+        render_slash_suggestions(frame, area, chunks[3], state);
     }
 }
 
@@ -697,11 +698,7 @@ fn render_status_strip(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
     for pill in &state.tool_pills {
         let (fg, bg) = pill_colors(pill.status);
-        let detail = pill
-            .detail
-            .as_deref()
-            .map(|d| format!("({d})"))
-            .unwrap_or_default();
+        let detail = pill.detail.as_deref().map_or_default(|d| format!("({d})"));
         spans.push(Span::styled(
             format!(
                 " {} {} {:.0}ms{} ",
@@ -765,7 +762,9 @@ fn render_input_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" Prompt [Enter: send | Esc: abort | /rewind | Ctrl+Q: quit] ");
+            .title(
+                " Prompt [/ commands | Tab: complete | Enter: send | Esc: abort | Ctrl+Q: quit] ",
+            );
         frame.render_widget(Paragraph::new(line).block(block), area);
         let cursor_x = area
             .x
@@ -788,6 +787,81 @@ fn render_input_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             frame.set_cursor_position(Position::new(cursor_x, area.y));
         }
     }
+}
+
+fn render_slash_suggestions(
+    frame: &mut Frame<'_>,
+    screen_area: Rect,
+    input_area: Rect,
+    state: &TuiState,
+) {
+    let suggestions = state.slash_suggestions();
+    if suggestions.is_empty() || screen_area.width < 24 || input_area.y < 4 {
+        return;
+    }
+
+    let max_visible = suggestions
+        .len()
+        .min(8)
+        .min(input_area.y.saturating_sub(2) as usize);
+    if max_visible == 0 {
+        return;
+    }
+
+    let selected = state.slash_selected_index().min(suggestions.len() - 1);
+    let window_start = selected
+        .saturating_sub(max_visible.saturating_sub(1))
+        .min(suggestions.len().saturating_sub(max_visible));
+    let visible = &suggestions[window_start..window_start + max_visible];
+
+    let popup_h = (max_visible as u16).saturating_add(2);
+    let popup_w = screen_area.width.saturating_sub(2).min(96);
+    let popup_y = input_area.y.saturating_sub(popup_h);
+    let popup_area = Rect::new(screen_area.x.saturating_add(1), popup_y, popup_w, popup_h);
+
+    let lines: Vec<Line<'_>> = visible
+        .iter()
+        .enumerate()
+        .map(|(offset, spec)| {
+            let is_selected = window_start + offset == selected;
+            let row_style = if is_selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let prefix = if is_selected { "▸ " } else { "  " };
+            let cmd_style = Style::default()
+                .fg(if is_selected {
+                    Color::LightCyan
+                } else {
+                    Color::Cyan
+                })
+                .add_modifier(Modifier::BOLD);
+            Line::from(vec![
+                Span::styled(prefix, cmd_style),
+                Span::styled(format!("{:<26} ", spec.usage), cmd_style),
+                Span::styled(spec.summary, Style::default().fg(Color::Gray)),
+            ])
+            .style(row_style)
+        })
+        .collect();
+
+    let title = format!(
+        " Slash Commands ({}/{} | ↑↓ select | Tab complete | Enter run) ",
+        selected + 1,
+        suggestions.len()
+    );
+    let popup = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(title),
+    );
+    frame.render_widget(Clear, popup_area);
+    frame.render_widget(popup, popup_area);
 }
 
 fn estimate_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
@@ -1029,5 +1103,38 @@ mod tests {
         assert!(!inner.contains(&b'\x1b'));
         assert!(!inner.contains(&b'\n'));
         assert_eq!(inner, b"done[31mnow");
+    }
+
+    #[test]
+    fn slash_command_popup_renders_matching_commands_when_typing_slash() {
+        let mut state = TuiState::new();
+        for ch in "/m".chars() {
+            state.handle_key_event(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut renderer = TuiRenderer::new();
+        assert!(
+            renderer
+                .render_if_dirty(&mut terminal, &state)
+                .expect("render")
+        );
+
+        let screen = buffer_text(terminal.backend());
+        assert!(
+            screen.contains("Slash Commands"),
+            "missing popup title:\n{screen}"
+        );
+        assert!(
+            screen.contains("/model [name]"),
+            "missing /model item:\n{screen}"
+        );
+        assert!(
+            screen.contains("/memory <query>"),
+            "missing /memory item:\n{screen}"
+        );
     }
 }

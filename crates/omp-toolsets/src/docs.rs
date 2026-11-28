@@ -775,7 +775,8 @@ fn parse_pdf_literal_string(slice: &[u8], start: usize) -> (String, usize) {
 fn decode_pdf_bytes(raw: &[u8]) -> String {
     if raw.starts_with(&[0xfe, 0xff]) && raw.len() >= 4 {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .chunks(2)
+            .filter(|c| c.len() == 2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&units);

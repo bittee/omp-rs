@@ -855,8 +855,10 @@ fn format_dom_attrs(attrs: Option<&Value>) -> String {
         return String::new();
     };
     let mut pairs = Vec::new();
-    for chunk in arr.chunks_exact(2) {
-        if let (Some(k), Some(v)) = (chunk[0].as_str(), chunk[1].as_str()) {
+    for chunk in arr.chunks(2) {
+        if let [k_val, v_val] = chunk
+            && let (Some(k), Some(v)) = (k_val.as_str(), v_val.as_str())
+        {
             pairs.push(format!("{k}=\"{v}\""));
         }
     }

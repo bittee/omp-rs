@@ -568,8 +568,7 @@ async fn collect_post_edit_lsp_delta(
             .batch_diagnostics(vec![rel.to_path_buf()])
             .await
             .ok()
-            .map(|(_items, s)| s)
-            .unwrap_or_default()
+            .map_or_default(|(_items, s)| s)
     } else {
         state
             .lsp
@@ -1535,13 +1534,12 @@ fn resolve_subagent_paths(state: &ToolRuntimeState, args: &Value) -> Result<Reso
     let raw: Vec<String> = args
         .get("paths")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     // Validate zero-trust paths before spawning subagent context.
     let mut resolved = Vec::with_capacity(raw.len());

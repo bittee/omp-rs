@@ -1206,7 +1206,7 @@ fn decode_embedding(blob: &[u8]) -> MemoryResult<Vec<f32>> {
         )));
     }
     let mut out = Vec::with_capacity(EMBEDDING_DIM);
-    for chunk in blob.chunks_exact(4) {
+    for chunk in blob.chunks(4) {
         let arr = [chunk[0], chunk[1], chunk[2], chunk[3]];
         out.push(f32::from_le_bytes(arr));
     }
