@@ -1,0 +1,28 @@
+[package]
+name = "omp-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+notify.workspace = true
+omp-core = { path = "../omp-core" }
+omp-lsp = { path = "../omp-lsp" }
+omp-memory = { path = "../omp-memory" }
+omp-search = { path = "../omp-search" }
+omp-worktree = { path = "../omp-worktree" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

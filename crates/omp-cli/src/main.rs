@@ -3,7 +3,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use omp_cli::modes::{
-    Cli, ResolvedAction, build_status_report, execute_run_mode, format_status, render_repo_map,
+    Cli, ResolvedAction, build_status_report, execute_daemon_command, execute_run_mode,
+    format_status, render_repo_map,
 };
 
 fn main() -> ExitCode {
@@ -45,6 +46,15 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("omp: repo-map failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ResolvedAction::Daemon(daemon_action) => {
+            match execute_daemon_command(&workspace_root, &daemon_action) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("omp: daemon command failed: {err}");
                     ExitCode::FAILURE
                 }
             }

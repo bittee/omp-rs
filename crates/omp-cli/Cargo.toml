@@ -20,10 +20,14 @@ clap.workspace = true
 crossbeam-channel.workspace = true
 futures-util.workspace = true
 omp-core = { path = "../omp-core" }
+omp-daemon = { path = "../omp-daemon" }
 omp-edit = { path = "../omp-edit" }
 omp-llm = { path = "../omp-llm" }
+omp-lsp = { path = "../omp-lsp" }
+omp-memory = { path = "../omp-memory" }
 omp-search = { path = "../omp-search" }
 omp-tui = { path = "../omp-tui" }
+omp-worktree = { path = "../omp-worktree" }
 parking_lot.workspace = true
 regex.workspace = true
 reqwest.workspace = true

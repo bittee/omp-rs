@@ -223,7 +223,17 @@ pub fn lazy_toolset_catalog() -> BTreeMap<String, ToolsetSpec> {
         (
             "memory",
             "Explicit cross-session hybrid vector + BM25 memory",
-            vec!["retain", "learn", "recall"],
+            vec!["retain", "learn", "recall", "supersede"],
+        ),
+        (
+            "lsp",
+            "Warm LSP pool with write-gated DiagnosticsLedger delta reporting and workspace rename",
+            vec!["diagnostics", "batch_check", "rename", "status"],
+        ),
+        (
+            "mcp",
+            "Lazy stdio/JSON-RPC MCP server registry and tool invocation bus",
+            vec!["connect", "list_tools", "call", "disconnect"],
         ),
         (
             "docs",

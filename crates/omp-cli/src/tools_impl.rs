@@ -16,21 +16,28 @@ use omp_core::vfs::{SecretMasker, SpeculativeVfs, TimeTravelStore};
 use omp_core::workflow::{
     CapabilityMask, TransitionTrigger, WorkflowMachine, WorkflowSpec, WorkflowStatus,
 };
+use omp_daemon::{McpRegistry, OmpdClient};
 use omp_edit::{
     AstLanguage, AstRewrite, BatchEditOptions, CommitMode, EditEngine, FileEditOp, FileEditRequest,
     HashEditOp, HashEditOptions, apply_hash_edits_with_options, compute_line_delta,
     format_hashline_range, format_hashlines, parse_compact_patch, rewrite_ast_str,
     search_ast_pattern, validate_delimiter_delta, validate_no_new_syntax_errors,
 };
+use omp_lsp::{DapSessionManager, WriteGatedLsp};
+use omp_memory::MemoryStore;
 use omp_search::{
     GrepHit, LineRange, RepoMapConfig, SearchOptions, SourceLanguage, build_repo_map,
     fold_path_to_signatures, glob_files, grep_search, search_ast_symbols,
 };
+use omp_worktree::WorktreeManager;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::boat_client::BoatClient;
+use crate::kernel::{KernelManager, LoopbackToolBridge};
+use crate::toolsets;
 
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 600_000;
@@ -47,6 +54,7 @@ pub trait SubagentLlmDelegate: Send + Sync + 'static {
         paths: &[String],
         allowed_capabilities: CapabilityMask,
         context_summary: &str,
+        worktree_path: Option<&Path>,
     ) -> Result<String>;
 }
 
@@ -57,8 +65,15 @@ pub struct ToolRuntimeState {
     pub masker: Arc<RwLock<SecretMasker>>,
     pub time_travel: Option<Arc<Mutex<TimeTravelStore>>>,
     pub speculative: bool,
+    pub ephemeral: bool,
     pub mounted_toolsets: Arc<RwLock<BTreeMap<String, ToolsetSpec>>>,
     pub boat_client: Arc<BoatClient>,
+    pub kernel: Arc<KernelManager>,
+    pub dap: Arc<DapSessionManager>,
+    pub lsp: Arc<WriteGatedLsp>,
+    pub mcp: Arc<McpRegistry>,
+    pub daemon: Option<Arc<OmpdClient>>,
+    memory: Mutex<Option<Arc<MemoryStore>>>,
     pub subagent_delegate: Option<Arc<dyn SubagentLlmDelegate>>,
 }
 
@@ -71,17 +86,61 @@ impl ToolRuntimeState {
         let _ = masker.ingest_workspace_dotenvs(vfs.workspace_root());
         let boat_client =
             BoatClient::from_env().or_else(|_| BoatClient::from_config(&BoatConfig::default()))?;
+        let ws_root = vfs.workspace_root().to_path_buf();
 
         Ok(Self {
-            workspace_root: vfs.workspace_root().to_path_buf(),
+            kernel: Arc::new(KernelManager::new(&ws_root)),
+            workspace_root: ws_root,
             vfs: Arc::new(RwLock::new(vfs)),
             masker: Arc::new(RwLock::new(masker)),
             time_travel: None,
             speculative,
+            ephemeral: false,
             mounted_toolsets: Arc::new(RwLock::new(BTreeMap::new())),
             boat_client: Arc::new(boat_client),
+            dap: Arc::new(DapSessionManager::new()),
+            lsp: Arc::new(WriteGatedLsp::new()),
+            mcp: Arc::new(McpRegistry::new()),
+            daemon: None,
+            memory: Mutex::new(None),
             subagent_delegate: None,
         })
+    }
+
+    #[must_use]
+    pub const fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
+
+    #[must_use]
+    pub fn with_daemon_client(mut self, client: Arc<OmpdClient>) -> Self {
+        self.daemon = Some(client);
+        self
+    }
+
+    #[must_use]
+    pub fn with_memory_store(mut self, store: Arc<MemoryStore>) -> Self {
+        self.memory = Mutex::new(Some(store));
+        self
+    }
+
+    /// Lazily opens (or returns cached) hybrid `MemoryStore` at `<workspace>/.omp/memory.db` (or in-memory if `ephemeral`).
+    pub fn memory_store(&self) -> Result<Arc<MemoryStore>> {
+        let mut guard = self.memory.lock();
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let opened = if self.ephemeral {
+            MemoryStore::open_in_memory()
+        } else {
+            let db_path = self.workspace_root.join(".omp").join("memory.db");
+            MemoryStore::open(db_path)
+        }
+        .map_err(|e| OmpError::Session(e.to_string()))?;
+        let arc = Arc::new(opened);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     #[must_use]
@@ -981,6 +1040,77 @@ impl LoadToolsetTool {
     pub fn new(state: Arc<ToolRuntimeState>) -> Self {
         Self { state }
     }
+
+    async fn dispatch_toolset_op(
+        &self,
+        ctx: &ToolContext,
+        toolset: &str,
+        op_name: &str,
+        op_args: &Value,
+    ) -> Result<Option<(Value, bool)>> {
+        match toolset {
+            "boat" => {
+                let res = self
+                    .state
+                    .boat_client
+                    .dispatch_op(&ctx.workspace_root, op_name, op_args)
+                    .await?;
+                Ok(Some((res, false)))
+            }
+            "kernel" => {
+                let bridge = ToolLoopbackBridge {
+                    state: Arc::clone(&self.state),
+                    ctx: ctx.clone(),
+                };
+                let res = self
+                    .state
+                    .kernel
+                    .dispatch_op(op_name, op_args, &bridge)
+                    .await?;
+                let is_err = res.get("ok").and_then(Value::as_bool) == Some(false);
+                Ok(Some((res, is_err)))
+            }
+            "dap" => {
+                let res = toolsets::dispatch_dap_op(
+                    &self.state.dap,
+                    &self.state.workspace_root,
+                    op_name,
+                    op_args,
+                    |p| self.state.resolve_workspace_path(p).map(|(full, _)| full),
+                )
+                .await?;
+                Ok(Some((res, false)))
+            }
+            "lsp" => {
+                let res = toolsets::dispatch_lsp_op(
+                    &self.state.lsp,
+                    &self.state.workspace_root,
+                    op_name,
+                    op_args,
+                    |p| self.state.resolve_workspace_path(p).map(|(full, _)| full),
+                )
+                .await?;
+                Ok(Some((res, false)))
+            }
+            "memory" => {
+                let store = self.state.memory_store()?;
+                let res = toolsets::dispatch_memory_op(&store, &ctx.session_id, op_name, op_args)?;
+                Ok(Some((res, false)))
+            }
+            "mcp" => {
+                let res = toolsets::dispatch_mcp_op(
+                    &self.state.mcp,
+                    &self.state.workspace_root,
+                    op_name,
+                    op_args,
+                    |p| self.state.resolve_workspace_path(p).map(|(full, _)| full),
+                )
+                .await?;
+                Ok(Some((res, false)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 #[async_trait]
@@ -1017,21 +1147,18 @@ impl CoreTool for LoadToolsetTool {
         let op = args.get("op").and_then(Value::as_str);
         let op_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
 
-        if toolset == "boat"
-            && let Some(op_name) = op
+        if let Some(op_name) = op
             && op_name != "mount"
+            && let Some((res, is_error)) = self
+                .dispatch_toolset_op(ctx, toolset, op_name, &op_args)
+                .await?
         {
-            let res = self
-                .state
-                .boat_client
-                .dispatch_op(&ctx.workspace_root, op_name, &op_args)
-                .await?;
             let rendered = serde_json::to_string_pretty(&res)?;
             return Ok(ToolOutput {
                 call_id,
                 tool_name: "load_toolset".to_string(),
                 content: self.state.mask_text(&rendered),
-                is_error: false,
+                is_error,
                 mutated_files: Vec::new(),
             });
         }
@@ -1042,7 +1169,12 @@ impl CoreTool for LoadToolsetTool {
             "summary": spec.summary,
             "operations": spec.operations,
             "requested_op": op,
-            "status": if op.is_some() && toolset != "boat" {
+            "status": if op.is_some()
+                && !matches!(
+                    toolset,
+                    "boat" | "kernel" | "dap" | "lsp" | "memory" | "mcp"
+                )
+            {
                 "mounted_in_tail_delta"
             } else {
                 "ready"
@@ -1056,6 +1188,32 @@ impl CoreTool for LoadToolsetTool {
             is_error: false,
             mutated_files: Vec::new(),
         })
+    }
+}
+
+struct ToolLoopbackBridge {
+    state: Arc<ToolRuntimeState>,
+    ctx: ToolContext,
+}
+
+#[async_trait]
+impl LoopbackToolBridge for ToolLoopbackBridge {
+    async fn call_tool(&self, tool_name: &str, args: Value) -> Result<String> {
+        match tool_name {
+            "read" => {
+                let out = ReadTool::new(Arc::clone(&self.state))
+                    .execute(&self.ctx, "kernel_read".to_string(), args)
+                    .await?;
+                Ok(out.content)
+            }
+            "search" => {
+                let out = SearchTool::new(Arc::clone(&self.state))
+                    .execute(&self.ctx, "kernel_search".to_string(), args)
+                    .await?;
+                Ok(out.content)
+            }
+            other => Err(OmpError::UnknownTool(other.to_string())),
+        }
     }
 }
 
@@ -1094,41 +1252,8 @@ impl CoreTool for SubagentTool {
                     message: "missing required string 'task'".to_string(),
                 })?;
 
-        let role = match args
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("explorer")
-        {
-            "explorer" => ModelRole::Explorer,
-            "coder" => ModelRole::Coder,
-            "advisor" => ModelRole::Advisor,
-            other => {
-                return Err(OmpError::InvalidArgs {
-                    tool: "subagent".to_string(),
-                    message: format!(
-                        "invalid role '{other}'; expected explorer, coder, or advisor"
-                    ),
-                });
-            }
-        };
-
-        let paths: Vec<String> = args
-            .get("paths")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Validate zero-trust paths before spawning subagent context.
-        let mut resolved_paths = Vec::with_capacity(paths.len());
-        for p in &paths {
-            let (full, rel) = self.state.resolve_workspace_path(p)?;
-            resolved_paths.push((full, rel));
-        }
+        let (role, spec) = parse_subagent_role(args.get("role").and_then(Value::as_str))?;
+        let paths = resolve_subagent_paths(&self.state, &args)?;
 
         let parent_mask = CapabilityMask::ALL;
         let child_mask = parent_mask.delegate_for_role(role);
@@ -1138,29 +1263,45 @@ impl CoreTool for SubagentTool {
             .map(|d| d.name)
             .collect();
 
-        let spec = match role {
-            ModelRole::Coder => WorkflowSpec::standard_coding_pipeline(),
-            ModelRole::Explorer | ModelRole::Advisor | ModelRole::Router | ModelRole::Compactor => {
-                WorkflowSpec::read_only_audit_pipeline()
-            }
-        };
-
         let mut machine = WorkflowMachine::start(spec)?;
         let stage_caps = machine.current_capabilities();
+
+        let use_worktree = args
+            .get("worktree")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let merge_back = args
+            .get("merge_back")
+            .and_then(Value::as_bool)
+            .unwrap_or(role == ModelRole::Coder);
 
         // Fork an isolated Copy-on-Write VFS overlay for the subagent.
         let child_vfs = self.state.vfs.read().fork();
         let context_summary =
-            collect_subagent_context(&self.state, &child_vfs, &resolved_paths, 1200)?;
+            collect_subagent_context(&self.state, &child_vfs, &paths.resolved, 1200)?;
 
-        let delegate_output = if let Some(delegate) = &self.state.subagent_delegate {
-            Some(
-                delegate
-                    .run_subagent(role, task, &paths, child_mask, &context_summary)
-                    .await?,
+        let (delegate_output, worktree_info, mutated_files) = if use_worktree {
+            run_subagent_in_worktree(
+                &self.state,
+                role,
+                task,
+                &paths.raw,
+                child_mask,
+                &context_summary,
+                merge_back,
             )
+            .await?
         } else {
-            None
+            let out = if let Some(delegate) = &self.state.subagent_delegate {
+                Some(
+                    delegate
+                        .run_subagent(role, task, &paths.raw, child_mask, &context_summary, None)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            (out, Value::Null, Vec::new())
         };
 
         // Advance deterministic workflow state machine cleanly through its audit/verification pipeline.
@@ -1174,6 +1315,7 @@ impl CoreTool for SubagentTool {
             "workflow_status": machine.status(),
             "workflow_steps": machine.step_count(),
             "isolated_vfs_dirty": child_vfs.is_dirty(),
+            "worktree": worktree_info,
             "context_summary": context_summary,
             "result": delegate_output
         });
@@ -1185,9 +1327,126 @@ impl CoreTool for SubagentTool {
                 .state
                 .mask_text(&serde_json::to_string_pretty(&payload)?),
             is_error: !matches!(machine.status(), WorkflowStatus::Completed),
-            mutated_files: Vec::new(),
+            mutated_files,
         })
     }
+}
+
+struct ResolvedSubagentPaths {
+    raw: Vec<String>,
+    resolved: Vec<(PathBuf, PathBuf)>,
+}
+
+fn parse_subagent_role(raw: Option<&str>) -> Result<(ModelRole, WorkflowSpec)> {
+    let role = match raw.unwrap_or("explorer") {
+        "explorer" => ModelRole::Explorer,
+        "coder" => ModelRole::Coder,
+        "advisor" => ModelRole::Advisor,
+        other => {
+            return Err(OmpError::InvalidArgs {
+                tool: "subagent".to_string(),
+                message: format!("invalid role '{other}'; expected explorer, coder, or advisor"),
+            });
+        }
+    };
+    let spec = match role {
+        ModelRole::Coder => WorkflowSpec::standard_coding_pipeline(),
+        ModelRole::Explorer | ModelRole::Advisor | ModelRole::Router | ModelRole::Compactor => {
+            WorkflowSpec::read_only_audit_pipeline()
+        }
+    };
+    Ok((role, spec))
+}
+
+fn resolve_subagent_paths(state: &ToolRuntimeState, args: &Value) -> Result<ResolvedSubagentPaths> {
+    let raw: Vec<String> = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Validate zero-trust paths before spawning subagent context.
+    let mut resolved = Vec::with_capacity(raw.len());
+    for p in &raw {
+        let (full, rel) = state.resolve_workspace_path(p)?;
+        resolved.push((full, rel));
+    }
+    Ok(ResolvedSubagentPaths { raw, resolved })
+}
+
+async fn run_subagent_in_worktree(
+    state: &ToolRuntimeState,
+    role: ModelRole,
+    task: &str,
+    paths: &[String],
+    child_mask: CapabilityMask,
+    context_summary: &str,
+    merge_back: bool,
+) -> Result<(Option<String>, Value, Vec<PathBuf>)> {
+    let mgr = WorktreeManager::new(&state.workspace_root)
+        .map_err(|e| OmpError::Session(format!("worktree unavailable: {e}")))?;
+    let wt_id = format!("subagent-{}", Uuid::new_v4().simple());
+    let wt = mgr
+        .spawn_isolated(&wt_id)
+        .map_err(|e| OmpError::Session(format!("failed spawning isolated worktree: {e}")))?;
+
+    let delegate_res = if let Some(delegate) = &state.subagent_delegate {
+        delegate
+            .run_subagent(
+                role,
+                task,
+                paths,
+                child_mask,
+                context_summary,
+                Some(&wt.path),
+            )
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    };
+
+    let mut mutated_files = Vec::new();
+    let info_res: Result<Value> = if delegate_res.is_ok() {
+        let changed = mgr
+            .changed_files(&wt)
+            .map_err(|e| OmpError::Session(e.to_string()))?;
+        let diff_stat = mgr
+            .diff_stat(&wt)
+            .map_err(|e| OmpError::Session(e.to_string()))?;
+        let merge_report = if role == ModelRole::Coder && merge_back {
+            let rep = mgr
+                .merge_back(&wt)
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            mutated_files.extend(rep.merged_files.iter().cloned());
+            mutated_files.extend(rep.deleted_files.iter().cloned());
+            Some(rep)
+        } else {
+            None
+        };
+        Ok(json!({
+            "id": wt.id,
+            "base_commit": wt.base_commit,
+            "changed_files": changed,
+            "diff_stat": diff_stat,
+            "merge_back": merge_report
+        }))
+    } else {
+        Ok(Value::Null)
+    };
+
+    let cleanup_res = mgr.cleanup(&wt);
+    let delegate_out = delegate_res?;
+    let info = info_res?;
+    if let Err(err) = cleanup_res {
+        return Err(OmpError::Session(format!("worktree cleanup failed: {err}")));
+    }
+    Ok((delegate_out, info, mutated_files))
 }
 
 fn collect_subagent_context(
@@ -1550,5 +1809,179 @@ mod tests {
             )
             .await;
         assert!(matches!(escape, Err(OmpError::UnsafePath(_))));
+    }
+
+    #[tokio::test]
+    async fn load_toolset_kernel_runs_python_with_masked_loopback_bridge() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("data.txt"),
+            "alpha_line\nSECRET=sk-live-secret-9876543210\n",
+        )
+        .expect("write");
+
+        let state = Arc::new(ToolRuntimeState::new(temp.path(), false).expect("state"));
+        let registry = CoreToolRegistry::new(Arc::clone(&state));
+        let ctx = test_ctx(temp.path());
+
+        let out = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_kernel".to_string(),
+                json!({
+                    "toolset": "kernel",
+                    "op": "eval",
+                    "args": {
+                        "code": "txt = tool.read('data.txt')\nfound = tool.search('alpha_line')\nlen(txt.splitlines())"
+                    }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("kernel eval");
+        assert!(!out.is_error);
+        assert!(out.content.contains("\"value\": \"2\""));
+        assert!(!out.content.contains("sk-live-secret-9876543210"));
+        assert_eq!(state.mounted_toolset_names(), vec!["kernel".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn load_toolset_memory_lsp_dap_mcp_dispatch_cleanly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = CoreToolRegistry::new(Arc::clone(&state));
+        let ctx = test_ctx(temp.path());
+
+        let learned = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_mem1".to_string(),
+                json!({
+                    "toolset": "memory",
+                    "op": "learn",
+                    "args": {
+                        "title": "Boat verify",
+                        "content": "Always run boat_verify.ps1 remotely instead of Windows cargo.",
+                        "tags": ["build", "boat"]
+                    }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("memory learn");
+        assert!(!learned.is_error);
+        assert!(learned.content.contains("Boat verify"));
+
+        let recalled = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_mem2".to_string(),
+                json!({
+                    "toolset": "memory",
+                    "op": "recall",
+                    "args": { "query": "boat_verify remotely" }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("memory recall");
+        assert!(recalled.content.contains("boat_verify.ps1"));
+
+        let lsp_status = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_lsp".to_string(),
+                json!({ "toolset": "lsp", "op": "status" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("lsp status");
+        assert!(!lsp_status.is_error);
+
+        let dap_list = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_dap".to_string(),
+                json!({ "toolset": "dap", "op": "list" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("dap list");
+        assert!(dap_list.content.contains("sessions"));
+
+        let mcp_list = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_mcp".to_string(),
+                json!({ "toolset": "mcp", "op": "list_servers" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("mcp list");
+        assert!(!mcp_list.is_error);
+    }
+
+    #[tokio::test]
+    async fn subagent_worktree_isolates_and_cleans_up_git_repo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "omp-test"]);
+        run_git(&["config", "user.email", "omp-test@example.com"]);
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").expect("write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let state = Arc::new(ToolRuntimeState::new(temp.path(), false).expect("state"));
+        let registry = CoreToolRegistry::new(state);
+        let ctx = test_ctx(temp.path());
+
+        let out = registry
+            .execute_with_mask(
+                "subagent",
+                &ctx,
+                "c_wt".to_string(),
+                json!({
+                    "task": "audit repo in isolated worktree",
+                    "role": "explorer",
+                    "worktree": true,
+                    "paths": ["main.rs"]
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("subagent worktree");
+        assert!(!out.is_error);
+        assert!(out.content.contains("base_commit"));
+        assert!(out.content.contains("completed"));
     }
 }

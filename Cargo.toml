@@ -7,6 +7,10 @@ members = [
     "crates/omp-search",
     "crates/omp-llm",
     "crates/omp-tui",
+    "crates/omp-lsp",
+    "crates/omp-worktree",
+    "crates/omp-memory",
+    "crates/omp-daemon",
     "crates/omp-cli",
 ]
 
@@ -45,6 +49,7 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 memmap2 = "0.9"
+notify = "8"
 parking_lot = "0.12"
 ratatui = "0.30"
 rayon = "1"
@@ -53,6 +58,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+similar = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

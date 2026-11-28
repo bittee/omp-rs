@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::unbounded;
@@ -10,6 +13,7 @@ use omp_core::config::{BoatConfig, TieredModelConfig};
 use omp_core::error::{OmpError, Result};
 use omp_core::protocol::{AgentEvent, UiCommand};
 use omp_core::tool::{CoreToolId, lazy_toolset_catalog};
+use omp_daemon::{DaemonConfig, DaemonEndpoint, DaemonResponse, OmpDaemon, OmpdClient};
 use omp_search::{RepoMapConfig, build_repo_map};
 use omp_tui::{RuntimeConfig as TuiRuntimeConfig, run_terminal_tui};
 use serde::{Deserialize, Serialize};
@@ -69,8 +73,64 @@ pub struct Cli {
     #[arg(long)]
     pub speculative: bool,
 
+    /// Attach to a running `ompd` daemon (`--daemon` auto-discovers `.omp/ompd.json` or pass an endpoint).
+    #[arg(long, value_name = "ENDPOINT", num_args = 0..=1, default_missing_value = "auto")]
+    pub daemon: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the persistent `ompd` daemon for this workspace.
+    Start {
+        /// Preferred Unix domain socket path (defaults to `<workspace>/.omp/ompd.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Bind explicitly to a loopback TCP port instead of auto UDS/TCP.
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Disable live `notify` filesystem watcher.
+        #[arg(long)]
+        no_watcher: bool,
+
+        /// Emit JSON startup summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query status from the running `ompd` daemon.
+    Status {
+        /// Explicit daemon socket path or `host:port` TCP address.
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ping the running `ompd` daemon.
+    Ping {
+        /// Explicit daemon socket path or `host:port` TCP address.
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request graceful shutdown of the running `ompd` daemon.
+    Stop {
+        /// Explicit daemon socket path or `host:port` TCP address.
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Emit JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -95,6 +155,11 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage and attach to the persistent `ompd` background daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
 }
 
 /// Resolved startup execution target.
@@ -108,9 +173,33 @@ pub enum ResolvedAction {
         path: Option<PathBuf>,
         json: bool,
     },
+    Daemon(DaemonActionKind),
     Run {
         mode: CliMode,
         prompt: Option<String>,
+    },
+}
+
+/// Normalized daemon subcommand action returned by [`Cli::resolve_action`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonActionKind {
+    Start {
+        socket: Option<PathBuf>,
+        port: Option<u16>,
+        no_watcher: bool,
+        json: bool,
+    },
+    Status {
+        endpoint: Option<String>,
+        json: bool,
+    },
+    Ping {
+        endpoint: Option<String>,
+        json: bool,
+    },
+    Stop {
+        endpoint: Option<String>,
+        json: bool,
     },
 }
 
@@ -124,6 +213,31 @@ impl Cli {
                 path: path.clone(),
                 json: *json,
             },
+            Some(Commands::Daemon { action }) => ResolvedAction::Daemon(match action {
+                DaemonCommand::Start {
+                    socket,
+                    port,
+                    no_watcher,
+                    json,
+                } => DaemonActionKind::Start {
+                    socket: socket.clone(),
+                    port: *port,
+                    no_watcher: *no_watcher,
+                    json: *json,
+                },
+                DaemonCommand::Status { endpoint, json } => DaemonActionKind::Status {
+                    endpoint: endpoint.clone(),
+                    json: *json,
+                },
+                DaemonCommand::Ping { endpoint, json } => DaemonActionKind::Ping {
+                    endpoint: endpoint.clone(),
+                    json: *json,
+                },
+                DaemonCommand::Stop { endpoint, json } => DaemonActionKind::Stop {
+                    endpoint: endpoint.clone(),
+                    json: *json,
+                },
+            }),
             None => {
                 let mode = self.mode.unwrap_or_else(|| {
                     if self.prompt.is_some() || !stdout_is_tty {
@@ -522,6 +636,209 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
+/// Resolves the `ompd` IPC endpoint from an explicit string, `.omp/ompd.json`, or default socket.
+pub fn resolve_daemon_endpoint(
+    workspace_root: &Path,
+    explicit: Option<&str>,
+) -> Result<DaemonEndpoint> {
+    if let Some(raw) = explicit.filter(|s| *s != "auto" && !s.trim().is_empty()) {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            return Ok(DaemonEndpoint::Tcp(addr));
+        }
+        return Ok(DaemonEndpoint::Unix(PathBuf::from(raw)));
+    }
+    let discovery = daemon_discovery_path(workspace_root);
+    if discovery.is_file() {
+        let raw = fs::read_to_string(&discovery)?;
+        let endpoint: DaemonEndpoint = serde_json::from_str(&raw)?;
+        return Ok(endpoint);
+    }
+    if cfg!(unix) {
+        Ok(DaemonEndpoint::Unix(
+            workspace_root.join(".omp").join("ompd.sock"),
+        ))
+    } else {
+        Err(OmpError::Session(format!(
+            "no active daemon endpoint found at {}; run `omp daemon start` or pass --daemon <host:port>",
+            discovery.display()
+        )))
+    }
+}
+
+fn daemon_discovery_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".omp").join("ompd.json")
+}
+
+/// Executes `omp daemon start|status|ping|stop`.
+pub fn execute_daemon_command(workspace_root: &Path, action: &DaemonActionKind) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(execute_daemon_command_async(workspace_root, action))
+}
+
+async fn execute_daemon_command_async(
+    workspace_root: &Path,
+    action: &DaemonActionKind,
+) -> Result<()> {
+    match action {
+        DaemonActionKind::Start {
+            socket,
+            port,
+            no_watcher,
+            json,
+        } => run_daemon_start(workspace_root, socket.as_deref(), *port, *no_watcher, *json).await,
+        DaemonActionKind::Status { endpoint, json } => {
+            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
+            let client = OmpdClient::connect(&ep)
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let status = client
+                .status()
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "ompd pid={} uptime={}ms tracked_docs={} watcher={} lsp_servers={} mcp_servers={:?}",
+                    status.pid,
+                    status.uptime_ms,
+                    status.tracked_docs,
+                    status.watcher_active,
+                    status.lsp_servers,
+                    status.mcp_servers
+                );
+            }
+            Ok(())
+        }
+        DaemonActionKind::Ping { endpoint, json } => {
+            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
+            let client = OmpdClient::connect(&ep)
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let (uptime_ms, pid) = client
+                .ping()
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &json!({ "pong": true, "pid": pid, "uptime_ms": uptime_ms })
+                    )?
+                );
+            } else {
+                println!("pong pid={pid} uptime_ms={uptime_ms}");
+            }
+            Ok(())
+        }
+        DaemonActionKind::Stop { endpoint, json } => {
+            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
+            let client = OmpdClient::connect(&ep)
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            client
+                .shutdown()
+                .await
+                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let _ = fs::remove_file(daemon_discovery_path(workspace_root));
+            if *json {
+                println!("{}", serde_json::to_string(&json!({ "stopped": true }))?);
+            } else {
+                println!("ompd stopped");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_daemon_start(
+    workspace_root: &Path,
+    socket: Option<&Path>,
+    port: Option<u16>,
+    no_watcher: bool,
+    json: bool,
+) -> Result<()> {
+    let cfg = DaemonConfig::new(workspace_root).with_watcher(!no_watcher);
+    let daemon = OmpDaemon::new(cfg).map_err(|e| OmpError::Session(e.to_string()))?;
+    let running = if let Some(p) = port {
+        let addr: SocketAddr = ([127, 0, 0, 1], p).into();
+        daemon
+            .start_tcp(addr)
+            .await
+            .map_err(|e| OmpError::Session(e.to_string()))?
+    } else {
+        let sock = socket.map_or_else(
+            || workspace_root.join(".omp").join("ompd.sock"),
+            Path::to_path_buf,
+        );
+        daemon
+            .start_auto(Some(&sock))
+            .await
+            .map_err(|e| OmpError::Session(e.to_string()))?
+    };
+
+    let discovery = daemon_discovery_path(workspace_root);
+    if let Some(parent) = discovery.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(
+        &discovery,
+        serde_json::to_string_pretty(running.endpoint())?,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "running",
+                "endpoint": running.endpoint(),
+                "discovery_file": discovery
+            }))?
+        );
+    } else {
+        println!("ompd listening on {:?}", running.endpoint());
+    }
+    let _ = io::stdout().flush();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if running.connect_client().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+    }
+
+    running.shutdown().await;
+    let _ = fs::remove_file(&discovery);
+    Ok(())
+}
+
+async fn attach_daemon_if_requested(
+    workspace_root: &Path,
+    daemon_arg: Option<&str>,
+) -> Result<(Option<Arc<OmpdClient>>, Option<String>)> {
+    let Some(arg) = daemon_arg else {
+        return Ok((None, None));
+    };
+    let endpoint = resolve_daemon_endpoint(workspace_root, Some(arg))?;
+    let client = OmpdClient::connect(&endpoint)
+        .await
+        .map_err(|e| OmpError::Session(format!("failed attaching to ompd daemon: {e}")))?;
+    let initial_map = match client.repo_map_query(1500, Vec::new()).await {
+        Ok(DaemonResponse::RepoMap { rendered, .. }) if !rendered.trim().is_empty() => {
+            Some(rendered)
+        }
+        _ => None,
+    };
+    Ok((Some(Arc::new(client)), initial_map))
+}
+
 /// Runs the selected interactive or headless agent execution mode (`tui`, `text`, `json`, `rpc`, `acp`).
 pub fn execute_run_mode(
     cli: &Cli,
@@ -545,17 +862,38 @@ pub fn execute_run_mode(
         .with_speculative(cli.speculative);
     agent_cfg.resume_session_id.clone_from(&cli.session);
 
-    let state = Arc::new(ToolRuntimeState::new(workspace_root, cli.speculative)?);
-    let registry = Arc::new(CoreToolRegistry::new(state));
+    let mut state_builder =
+        ToolRuntimeState::new(workspace_root, cli.speculative)?.with_ephemeral(cli.ephemeral);
 
     match mode {
-        CliMode::Tui => run_tui_session(agent_cfg, registry, prompt),
+        CliMode::Tui => {
+            if let Some(daemon_arg) = cli.daemon.as_deref() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let (client_opt, map_opt) =
+                    rt.block_on(attach_daemon_if_requested(workspace_root, Some(daemon_arg)))?;
+                if let Some(client) = client_opt {
+                    state_builder = state_builder.with_daemon_client(client);
+                }
+                agent_cfg = agent_cfg.with_initial_repo_map(map_opt);
+            }
+            let registry = Arc::new(CoreToolRegistry::new(Arc::new(state_builder)));
+            run_tui_session(agent_cfg, registry, prompt)
+        }
         CliMode::Text | CliMode::Json => {
             let text = resolve_prompt_input(prompt)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(async move {
+                let (client_opt, map_opt) =
+                    attach_daemon_if_requested(workspace_root, cli.daemon.as_deref()).await?;
+                if let Some(client) = client_opt {
+                    state_builder = state_builder.with_daemon_client(client);
+                }
+                agent_cfg = agent_cfg.with_initial_repo_map(map_opt);
+                let registry = Arc::new(CoreToolRegistry::new(Arc::new(state_builder)));
                 let mut runtime = AgentRuntime::with_default_router(agent_cfg, registry)?;
                 if mode == CliMode::Json {
                     let sink = StdoutNdjsonSink;
@@ -571,13 +909,31 @@ pub fn execute_run_mode(
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(run_rpc_stdio(agent_cfg, registry, session_db))
+            rt.block_on(async move {
+                let (client_opt, map_opt) =
+                    attach_daemon_if_requested(workspace_root, cli.daemon.as_deref()).await?;
+                if let Some(client) = client_opt {
+                    state_builder = state_builder.with_daemon_client(client);
+                }
+                agent_cfg = agent_cfg.with_initial_repo_map(map_opt);
+                let registry = Arc::new(CoreToolRegistry::new(Arc::new(state_builder)));
+                run_rpc_stdio(agent_cfg, registry, session_db).await
+            })
         }
         CliMode::Acp => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(run_acp_stdio(agent_cfg, registry))
+            rt.block_on(async move {
+                let (client_opt, map_opt) =
+                    attach_daemon_if_requested(workspace_root, cli.daemon.as_deref()).await?;
+                if let Some(client) = client_opt {
+                    state_builder = state_builder.with_daemon_client(client);
+                }
+                agent_cfg = agent_cfg.with_initial_repo_map(map_opt);
+                let registry = Arc::new(CoreToolRegistry::new(Arc::new(state_builder)));
+                run_acp_stdio(agent_cfg, registry).await
+            })
         }
     }
 }
@@ -815,6 +1171,52 @@ mod tests {
                 json: false
             }
         );
+
+        let cli_daemon_attach =
+            Cli::try_parse_from(["omp", "--daemon", "-p", "hi"]).expect("parse");
+        assert_eq!(cli_daemon_attach.daemon.as_deref(), Some("auto"));
+
+        let cli_daemon_status =
+            Cli::try_parse_from(["omp", "daemon", "status", "--json"]).expect("parse");
+        assert_eq!(
+            cli_daemon_status.resolve_action(true),
+            ResolvedAction::Daemon(DaemonActionKind::Status {
+                endpoint: None,
+                json: true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_attach_discovers_endpoint_and_fetches_warm_repo_map() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("lib.rs"),
+            "pub fn daemon_warm_fn() -> u32 { 7 }\n",
+        )
+        .expect("write");
+
+        let cfg = DaemonConfig::new(temp.path()).with_watcher(false);
+        let daemon = OmpDaemon::new(cfg).expect("daemon");
+        let running = daemon.start_auto(None).await.expect("start");
+
+        let discovery = daemon_discovery_path(temp.path());
+        fs::create_dir_all(discovery.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &discovery,
+            serde_json::to_string_pretty(running.endpoint()).expect("json"),
+        )
+        .expect("write discovery");
+
+        let (client_opt, map_opt) = attach_daemon_if_requested(temp.path(), Some("auto"))
+            .await
+            .expect("attach");
+        let client = client_opt.expect("attached client");
+        let status = client.status().await.expect("status");
+        assert_eq!(status.workspace_root, temp.path());
+        assert!(map_opt.as_deref().unwrap_or("").contains("daemon_warm_fn"));
+
+        running.shutdown().await;
     }
 
     #[test]

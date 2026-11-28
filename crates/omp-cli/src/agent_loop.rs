@@ -40,6 +40,7 @@ pub struct AgentConfig {
     pub resume_session_id: Option<String>,
     pub speculative: bool,
     pub system_prompt: String,
+    pub initial_repo_map: Option<String>,
     pub model_override: Option<String>,
     pub models: TieredModelConfig,
     pub max_tokens: u32,
@@ -91,6 +92,7 @@ impl AgentConfig {
             resume_session_id: None,
             speculative: false,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            initial_repo_map: None,
             model_override: None,
             models,
             max_tokens: DEFAULT_MAX_TOKENS,
@@ -117,6 +119,12 @@ impl AgentConfig {
     #[must_use]
     pub fn with_speculative(mut self, speculative: bool) -> Self {
         self.speculative = speculative;
+        self
+    }
+
+    #[must_use]
+    pub fn with_initial_repo_map(mut self, repo_map: Option<String>) -> Self {
+        self.initial_repo_map = repo_map;
         self
     }
 }
@@ -220,10 +228,14 @@ impl AgentRuntime {
         tools: Arc<CoreToolRegistry>,
         router: TieredRouter,
     ) -> Result<Self> {
-        let map_cfg = RepoMapConfig::new(&config.workspace_root, 1500);
-        let static_repo_map = build_repo_map(&map_cfg)
-            .map(|m| m.rendered)
-            .unwrap_or_default();
+        let static_repo_map = if let Some(precomputed) = &config.initial_repo_map {
+            precomputed.clone()
+        } else {
+            let map_cfg = RepoMapConfig::new(&config.workspace_root, 1500);
+            build_repo_map(&map_cfg)
+                .map(|m| m.rendered)
+                .unwrap_or_default()
+        };
 
         let prefix_builder =
             PrefixLockedRequestBuilder::new(&config.system_prompt, static_repo_map);
@@ -646,6 +658,7 @@ impl AgentRuntime {
 
                     // Execute any remaining (mutating or non-early) tool calls in deterministic order.
                     let mut ordered_outputs = Vec::with_capacity(tool_calls.len());
+                    let mut turn_mutated_files = Vec::new();
                     for tc in &tool_calls {
                         if let Some(already) = early_outputs.remove(&tc.call_id) {
                             ordered_outputs.push(already);
@@ -671,6 +684,7 @@ impl AgentRuntime {
                         }
                         for path in &out.mutated_files {
                             mutated_files_all.insert(path.clone());
+                            turn_mutated_files.push(path.clone());
                         }
                         sink.emit(AgentEvent::ToolCompleted {
                             call_id: out.call_id.clone(),
@@ -679,6 +693,35 @@ impl AgentRuntime {
                             is_error: out.is_error,
                         });
                         ordered_outputs.push(out);
+                    }
+
+                    if !turn_mutated_files.is_empty() && !self.config.speculative {
+                        let daemon_summary = if let Some(daemon) = &self.tools.state().daemon {
+                            daemon
+                                .batch_diagnostics(turn_mutated_files.clone())
+                                .await
+                                .ok()
+                                .map(|(_items, summary)| summary)
+                        } else {
+                            None
+                        };
+                        let diag_delta = if let Some(summary) = daemon_summary {
+                            summary
+                        } else {
+                            let abs_paths: Vec<PathBuf> = turn_mutated_files
+                                .iter()
+                                .map(|rel| self.config.workspace_root.join(rel))
+                                .collect();
+                            self.tools
+                                .state()
+                                .lsp
+                                .check_paths(&self.config.workspace_root, &abs_paths)
+                                .await
+                                .format_for_llm()
+                        };
+                        if !diag_delta.trim().is_empty() {
+                            tail_delta.push_diagnostic(self.tools.state().mask_text(&diag_delta));
+                        }
                     }
 
                     if turn_had_error {
