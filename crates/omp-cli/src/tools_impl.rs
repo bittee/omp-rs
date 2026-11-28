@@ -25,10 +25,12 @@ use omp_edit::{
 };
 use omp_lsp::{DapSessionManager, WriteGatedLsp};
 use omp_memory::MemoryStore;
+use omp_plugin::PluginManager;
 use omp_search::{
     GrepHit, LineRange, RepoMapConfig, SearchOptions, SourceLanguage, build_repo_map,
     fold_path_to_signatures, glob_files, grep_search, search_ast_symbols,
 };
+use omp_toolsets::{BrowserSessionManager, SshControlPool, SshPoolConfig};
 use omp_worktree::WorktreeManager;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -72,6 +74,9 @@ pub struct ToolRuntimeState {
     pub dap: Arc<DapSessionManager>,
     pub lsp: Arc<WriteGatedLsp>,
     pub mcp: Arc<McpRegistry>,
+    pub browser: Arc<BrowserSessionManager>,
+    pub ssh: Arc<SshControlPool>,
+    pub plugins: Arc<PluginManager>,
     pub daemon: Option<Arc<OmpdClient>>,
     memory: Mutex<Option<Arc<MemoryStore>>>,
     pub subagent_delegate: Option<Arc<dyn SubagentLlmDelegate>>,
@@ -84,15 +89,26 @@ impl ToolRuntimeState {
         let vfs = SpeculativeVfs::new(&root)?;
         let mut masker = SecretMasker::new();
         let _ = masker.ingest_workspace_dotenvs(vfs.workspace_root());
+        let masker_arc = Arc::new(RwLock::new(masker));
         let boat_client =
             BoatClient::from_env().or_else(|_| BoatClient::from_config(&BoatConfig::default()))?;
         let ws_root = vfs.workspace_root().to_path_buf();
+        let ssh = Arc::new(SshControlPool::with_masker(
+            SshPoolConfig::default(),
+            Arc::clone(&masker_arc),
+        ));
+        let plugins = Arc::new(PluginManager::with_workspace_root(&ws_root).map_err(|e| {
+            OmpError::Provider {
+                provider: "omp-plugin".to_string(),
+                message: e.to_string(),
+            }
+        })?);
 
         Ok(Self {
             kernel: Arc::new(KernelManager::new(&ws_root)),
             workspace_root: ws_root,
             vfs: Arc::new(RwLock::new(vfs)),
-            masker: Arc::new(RwLock::new(masker)),
+            masker: masker_arc,
             time_travel: None,
             speculative,
             ephemeral: false,
@@ -101,6 +117,9 @@ impl ToolRuntimeState {
             dap: Arc::new(DapSessionManager::new()),
             lsp: Arc::new(WriteGatedLsp::new()),
             mcp: Arc::new(McpRegistry::new()),
+            browser: Arc::new(BrowserSessionManager::new()),
+            ssh,
+            plugins,
             daemon: None,
             memory: Mutex::new(None),
             subagent_delegate: None,
@@ -1108,6 +1127,33 @@ impl LoadToolsetTool {
                 .await?;
                 Ok(Some((res, false)))
             }
+            "browser" => {
+                let res =
+                    toolsets::dispatch_browser_op(&self.state.browser, op_name, op_args).await?;
+                Ok(Some((res, false)))
+            }
+            "ssh" => {
+                let res = toolsets::dispatch_ssh_op(
+                    &self.state.ssh,
+                    &self.state.workspace_root,
+                    op_name,
+                    op_args,
+                )
+                .await?;
+                Ok(Some((res, false)))
+            }
+            "docs" => {
+                let res = toolsets::dispatch_docs_op(&self.state.workspace_root, op_name, op_args)
+                    .await?;
+                Ok(Some((res, false)))
+            }
+            "plugin" => {
+                let res =
+                    toolsets::dispatch_plugin_op(&self.state.plugins, op_name, op_args, |p| {
+                        self.state.resolve_workspace_path(p).map(|(full, _)| full)
+                    })?;
+                Ok(Some((res, false)))
+            }
             _ => Ok(None),
         }
     }
@@ -1172,7 +1218,16 @@ impl CoreTool for LoadToolsetTool {
             "status": if op.is_some()
                 && !matches!(
                     toolset,
-                    "boat" | "kernel" | "dap" | "lsp" | "memory" | "mcp"
+                    "boat"
+                        | "kernel"
+                        | "dap"
+                        | "lsp"
+                        | "memory"
+                        | "mcp"
+                        | "browser"
+                        | "ssh"
+                        | "docs"
+                        | "plugin"
                 )
             {
                 "mounted_in_tail_delta"
@@ -1983,5 +2038,141 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("base_commit"));
         assert!(out.content.contains("completed"));
+    }
+
+    #[tokio::test]
+    async fn load_toolset_docs_browser_ssh_dispatch_cleanly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("sample.pdf"),
+            b"%PDF-1.4\n1 0 obj\n<<>>\nstream\nBT (Hello OMP Stage4) Tj ET\nendstream\n%%EOF\n",
+        )
+        .expect("write pdf");
+
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = CoreToolRegistry::new(Arc::clone(&state));
+        let ctx = test_ctx(temp.path());
+
+        let pdf_out = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_pdf".to_string(),
+                json!({
+                    "toolset": "docs",
+                    "op": "read_pdf",
+                    "args": { "path": "sample.pdf", "max_pages": 5 }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("docs read_pdf");
+        assert!(!pdf_out.is_error);
+        assert!(pdf_out.content.contains("Hello OMP Stage4"));
+
+        let browser_list = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_br".to_string(),
+                json!({ "toolset": "browser", "op": "list" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("browser list");
+        assert!(browser_list.content.contains("sessions"));
+
+        let ssh_bad = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_ssh".to_string(),
+                json!({
+                    "toolset": "ssh",
+                    "op": "exec",
+                    "args": { "target": "-oProxyCommand=evil", "command": "id" }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await;
+        assert!(ssh_bad.is_err());
+    }
+
+    #[tokio::test]
+    async fn load_toolset_plugin_load_invoke_unload_cleanly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = CoreToolRegistry::new(Arc::clone(&state));
+        let ctx = test_ctx(temp.path());
+
+        let loaded = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_plg_load".to_string(),
+                json!({
+                    "toolset": "plugin",
+                    "op": "load",
+                    "args": {
+                        "name": "adder",
+                        "wat": "(module (func (export \"add\") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))"
+                    }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("plugin load");
+        assert!(loaded.content.contains("adder"));
+
+        let invoked = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_plg_inv".to_string(),
+                json!({
+                    "toolset": "plugin",
+                    "op": "invoke",
+                    "args": {
+                        "name": "adder",
+                        "func": "add",
+                        "arg0": 19,
+                        "arg1": 23
+                    }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("plugin invoke");
+        assert!(invoked.content.contains("42"));
+
+        let unloaded = registry
+            .execute_with_mask(
+                "load_toolset",
+                &ctx,
+                "c_plg_unload".to_string(),
+                json!({
+                    "toolset": "plugin",
+                    "op": "unload",
+                    "args": { "name": "adder" }
+                }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("plugin unload");
+        assert!(unloaded.content.contains("adder"));
     }
 }

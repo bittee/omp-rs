@@ -240,6 +240,11 @@ pub fn lazy_toolset_catalog() -> BTreeMap<String, ToolsetSpec> {
             "PDF, SQLite, and structured web documentation extraction",
             vec!["read_pdf", "query_sqlite", "fetch_markdown"],
         ),
+        (
+            "plugin",
+            "Sandboxed WASM (wasmtime) plugin loader, fuel-bounded execution, and capability audit",
+            vec!["load", "invoke", "list", "unload"],
+        ),
     ];
 
     entries

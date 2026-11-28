@@ -25,7 +25,9 @@ omp-edit = { path = "../omp-edit" }
 omp-llm = { path = "../omp-llm" }
 omp-lsp = { path = "../omp-lsp" }
 omp-memory = { path = "../omp-memory" }
+omp-plugin = { path = "../omp-plugin" }
 omp-search = { path = "../omp-search" }
+omp-toolsets = { path = "../omp-toolsets" }
 omp-tui = { path = "../omp-tui" }
 omp-worktree = { path = "../omp-worktree" }
 parking_lot.workspace = true

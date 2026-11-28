@@ -3,9 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use omp_core::error::{OmpError, Result};
+use omp_core::workflow::CapabilityMask;
 use omp_daemon::{McpRegistry, McpServerConfig};
 use omp_lsp::{DapLaunchConfig, DapSessionManager, Position, SourceBreakpoint, WriteGatedLsp};
 use omp_memory::{MemoryStore, MemoryTier, NewMemory, RecallQuery};
+use omp_plugin::{PluginError, PluginManager, PluginManifest};
+use omp_toolsets::{
+    BrowserSessionManager, DocsToolset, SshControlPool, SshSyncDirection, SshTarget, ToolsetError,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -383,6 +388,409 @@ where
     }
 }
 
+/// Dispatches `load_toolset("browser", op, args)` to [`BrowserSessionManager`].
+pub async fn dispatch_browser_op(
+    browser: &BrowserSessionManager,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    match op {
+        "connect" => {
+            let endpoint = required_str(args, &["endpoint", "ws_url", "url"], "browser")?;
+            let sid = opt_str(args, &["session_id", "sessionId"]);
+            let connected = browser
+                .connect(sid, endpoint)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(json!({ "session_id": connected, "status": "connected" }))
+        }
+        "launch" => {
+            let sid = opt_str(args, &["session_id", "sessionId"]);
+            let headless = args
+                .get("headless")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok());
+            let launched = browser
+                .launch_and_connect(sid, headless, port)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(json!({ "session_id": launched, "status": "launched", "headless": headless }))
+        }
+        "close" => {
+            let sid = required_str(args, &["session_id", "sessionId"], "browser")?;
+            let closed = browser
+                .close(sid)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(json!({ "session_id": sid, "closed": closed }))
+        }
+        "list" | "list_sessions" | "sessions" => {
+            Ok(json!({ "sessions": browser.list_sessions().await }))
+        }
+        _ => dispatch_browser_page_op(browser, op, args).await,
+    }
+}
+
+async fn dispatch_browser_page_op(
+    browser: &BrowserSessionManager,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let sid = required_str(args, &["session_id", "sessionId"], "browser")?;
+    match op {
+        "navigate" => {
+            let url = required_str(args, &["url"], "browser")?;
+            let res = browser
+                .navigate(sid, url)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "click" => {
+            let selector = required_str(args, &["selector"], "browser")?;
+            let res = browser
+                .click(sid, selector)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "eval_js" | "eval" => {
+            let expr = required_str(args, &["expression", "expr", "script"], "browser")?;
+            let await_promise = args
+                .get("await_promise")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let res = browser
+                .eval_js(sid, expr, await_promise)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(json!({ "value": res }))
+        }
+        "screenshot" => {
+            let full_page = args
+                .get("full_page")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let res = browser
+                .screenshot(sid, full_page)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "dom_snapshot" | "snapshot" => {
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map_or(32_768, |v| usize::try_from(v).unwrap_or(32_768).max(1));
+            let res = browser
+                .dom_snapshot(sid, max_chars)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "console" | "console_messages" => {
+            let msgs = browser
+                .console_messages(sid)
+                .await
+                .map_err(|e| map_toolset_err("omp-browser", &e))?;
+            Ok(json!({ "messages": msgs }))
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!(
+                "unknown browser operation '{other}'; expected connect, launch, navigate, click, eval_js, screenshot, dom_snapshot, console, close, or list"
+            ),
+        }),
+    }
+}
+
+/// Dispatches `load_toolset("ssh", op, args)` to [`SshControlPool`].
+pub async fn dispatch_ssh_op(
+    ssh: &SshControlPool,
+    workspace_root: &Path,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let target = parse_ssh_target(args)?;
+    match op {
+        "exec" => {
+            let command = required_str(args, &["command", "cmd"], "ssh")?;
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            let res = ssh
+                .exec(&target, command, timeout_secs)
+                .await
+                .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "read" => {
+            let remote_path = required_str(args, &["remote_path", "path"], "ssh")?;
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map_or(1, |v| usize::try_from(v).unwrap_or(1).max(1));
+            let max_lines = args
+                .get("max_lines")
+                .and_then(Value::as_u64)
+                .map_or(200, |v| usize::try_from(v).unwrap_or(200).max(1));
+            let res = ssh
+                .read(&target, remote_path, start_line, max_lines)
+                .await
+                .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "sync" => {
+            let dir_str = opt_str(args, &["direction"]).unwrap_or("upload");
+            let direction = match dir_str {
+                "upload" => SshSyncDirection::Upload,
+                "download" => SshSyncDirection::Download,
+                other => {
+                    return Err(OmpError::InvalidArgs {
+                        tool: "load_toolset".to_string(),
+                        message: format!(
+                            "invalid ssh sync direction '{other}'; expected 'upload' or 'download'"
+                        ),
+                    });
+                }
+            };
+            let local_path = required_str(args, &["local_path", "local"], "ssh")?;
+            let remote_path = required_str(args, &["remote_path", "remote"], "ssh")?;
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            let res = ssh
+                .sync(
+                    &target,
+                    workspace_root,
+                    direction,
+                    local_path,
+                    remote_path,
+                    timeout_secs,
+                )
+                .await
+                .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "check" | "check_master" => {
+            let active = ssh
+                .check_master(&target)
+                .await
+                .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+            Ok(json!({ "target": target.destination(), "active": active }))
+        }
+        "close" | "close_master" => {
+            ssh.close_master(&target)
+                .await
+                .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+            Ok(json!({ "target": target.destination(), "closed": true }))
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!(
+                "unknown ssh operation '{other}'; expected exec, read, sync, check, or close"
+            ),
+        }),
+    }
+}
+
+/// Dispatches `load_toolset("docs", op, args)` to [`DocsToolset`].
+pub async fn dispatch_docs_op(workspace_root: &Path, op: &str, args: &Value) -> Result<Value> {
+    match op {
+        "query_sqlite" => {
+            let path = required_str(args, &["path", "db_path"], "docs")?;
+            let sql = required_str(args, &["sql", "query"], "docs")?;
+            let max_rows = args
+                .get("max_rows")
+                .and_then(Value::as_u64)
+                .map_or(200, |v| usize::try_from(v).unwrap_or(200).max(1));
+            let res = DocsToolset::query_sqlite(workspace_root, path, sql, max_rows)
+                .map_err(|e| map_toolset_err("omp-docs", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "read_pdf" => {
+            let path = required_str(args, &["path", "pdf_path"], "docs")?;
+            let max_pages = args
+                .get("max_pages")
+                .and_then(Value::as_u64)
+                .map_or(20, |v| usize::try_from(v).unwrap_or(20).max(1));
+            let res = DocsToolset::read_pdf(workspace_root, path, max_pages)
+                .map_err(|e| map_toolset_err("omp-docs", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "fetch_markdown" | "fetch" => {
+            let url = required_str(args, &["url"], "docs")?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .map_or(256 * 1024, |v| {
+                    usize::try_from(v).unwrap_or(256 * 1024).max(1)
+                });
+            let allow_private = args
+                .get("allow_private")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let res = DocsToolset::fetch_markdown(url, max_bytes, allow_private)
+                .await
+                .map_err(|e| map_toolset_err("omp-docs", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!(
+                "unknown docs operation '{other}'; expected query_sqlite, read_pdf, or fetch_markdown"
+            ),
+        }),
+    }
+}
+
+/// Dispatches `load_toolset("plugin", op, args)` to [`PluginManager`].
+pub fn dispatch_plugin_op<F>(
+    plugins: &PluginManager,
+    op: &str,
+    args: &Value,
+    resolve_path: F,
+) -> Result<Value>
+where
+    F: Fn(&str) -> Result<PathBuf>,
+{
+    match op {
+        "load" => load_plugin_from_args(plugins, args, resolve_path),
+        "invoke" => invoke_plugin_from_args(plugins, args),
+        "list" => Ok(json!({ "plugins": plugins.list() })),
+        "get" => {
+            let name = required_str(args, &["name", "plugin"], "plugin")?;
+            Ok(serde_json::to_value(plugins.get(name))?)
+        }
+        "unload" => {
+            let name = required_str(args, &["name", "plugin"], "plugin")?;
+            let removed = plugins.unload(name).map_err(|e| map_plugin_err(&e))?;
+            Ok(serde_json::to_value(removed)?)
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!(
+                "unknown plugin operation '{other}'; expected load, invoke, list, get, or unload"
+            ),
+        }),
+    }
+}
+
+fn load_plugin_from_args<F>(plugins: &PluginManager, args: &Value, resolve_path: F) -> Result<Value>
+where
+    F: Fn(&str) -> Result<PathBuf>,
+{
+    let name = required_str(args, &["name", "plugin"], "plugin")?;
+    let version = opt_str(args, &["version"]).unwrap_or("0.1.0");
+    let description = opt_str(args, &["description"]).unwrap_or("");
+    let mut manifest = PluginManifest::new(name, version, description);
+    if let Some(caps_val) = args.get("capabilities") {
+        let caps: CapabilityMask = serde_json::from_value(caps_val.clone())?;
+        manifest = manifest.with_capabilities(caps);
+    }
+    if let Some(fuel) = args.get("fuel_limit").and_then(Value::as_u64) {
+        manifest = manifest.with_fuel_limit(fuel);
+    }
+    if let Some(mem) = args
+        .get("memory_limit_bytes")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    {
+        manifest = manifest.with_memory_limit_bytes(mem);
+    }
+
+    let info = if let Some(wat) = opt_str(args, &["wat"]) {
+        plugins
+            .load_wat(manifest, wat)
+            .map_err(|e| map_plugin_err(&e))?
+    } else if let Some(path_raw) = opt_str(args, &["path"]) {
+        let full_path = resolve_path(path_raw)?;
+        plugins
+            .load_file(manifest, &full_path)
+            .map_err(|e| map_plugin_err(&e))?
+    } else {
+        return Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: "plugin load requires either 'wat' source or workspace 'path'".to_string(),
+        });
+    };
+    Ok(serde_json::to_value(info)?)
+}
+
+fn invoke_plugin_from_args(plugins: &PluginManager, args: &Value) -> Result<Value> {
+    let name = required_str(args, &["name", "plugin"], "plugin")?;
+    let func = required_str(args, &["func", "function"], "plugin")?;
+    let abi = opt_str(args, &["abi"]).unwrap_or_else(|| {
+        if args.get("arg0").is_some() || args.get("arg1").is_some() {
+            "i32_pair"
+        } else if args.get("input").is_some() {
+            "json"
+        } else {
+            "i32_unit"
+        }
+    });
+    match abi {
+        "i32_pair" => {
+            let lhs = args
+                .get("arg0")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let rhs = args
+                .get("arg1")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let res = plugins
+                .invoke_i32_pair(name, func, lhs, rhs)
+                .map_err(|e| map_plugin_err(&e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "i32_unit" => {
+            let res = plugins
+                .invoke_i32_unit(name, func)
+                .map_err(|e| map_plugin_err(&e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "json" => {
+            let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
+            let res = plugins
+                .invoke_json(name, func, &input)
+                .map_err(|e| map_plugin_err(&e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!("unknown plugin abi '{other}'; expected i32_pair, i32_unit, or json"),
+        }),
+    }
+}
+
+fn parse_ssh_target(args: &Value) -> Result<SshTarget> {
+    let raw = required_str(args, &["target", "host"], "ssh")?;
+    let mut target = SshTarget::parse(raw).map_err(|e| map_toolset_err("omp-ssh", &e))?;
+    if let Some(user) = opt_str(args, &["user"]) {
+        target = target
+            .with_user(user)
+            .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+    }
+    if let Some(port) = args
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+    {
+        target = target
+            .with_port(port)
+            .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+    }
+    if let Some(id_file) = opt_str(args, &["identity_file"]) {
+        target = target
+            .with_identity_file(id_file)
+            .map_err(|e| map_toolset_err("omp-ssh", &e))?;
+    }
+    Ok(target)
+}
+
 fn parse_source_breakpoints(args: &Value) -> Result<Vec<SourceBreakpoint>> {
     if let Some(arr) = args.get("breakpoints").and_then(Value::as_array) {
         let mut out = Vec::with_capacity(arr.len());
@@ -459,6 +867,20 @@ fn map_mem_err(err: &omp_memory::MemoryError) -> OmpError {
 fn map_mcp_err(err: &omp_daemon::McpError) -> OmpError {
     OmpError::Provider {
         provider: "omp-mcp".to_string(),
+        message: err.to_string(),
+    }
+}
+
+fn map_toolset_err(provider: &str, err: &ToolsetError) -> OmpError {
+    OmpError::Provider {
+        provider: provider.to_string(),
+        message: err.to_string(),
+    }
+}
+
+fn map_plugin_err(err: &PluginError) -> OmpError {
+    OmpError::Provider {
+        provider: "omp-plugin".to_string(),
         message: err.to_string(),
     }
 }

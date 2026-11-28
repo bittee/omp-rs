@@ -11,6 +11,8 @@ members = [
     "crates/omp-worktree",
     "crates/omp-memory",
     "crates/omp-daemon",
+    "crates/omp-toolsets",
+    "crates/omp-plugin",
     "crates/omp-cli",
 ]
 
@@ -62,6 +64,7 @@ similar = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.27"
@@ -69,6 +72,7 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 uuid = { version = "1", features = ["v4"] }
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "wat", "std"] }
 
 [profile.release]
 lto = "fat"
