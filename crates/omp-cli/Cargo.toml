@@ -1,0 +1,39 @@
+[package]
+name = "omp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "omp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+futures-util.workspace = true
+omp-core = { path = "../omp-core" }
+omp-edit = { path = "../omp-edit" }
+omp-llm = { path = "../omp-llm" }
+omp-search = { path = "../omp-search" }
+omp-tui = { path = "../omp-tui" }
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

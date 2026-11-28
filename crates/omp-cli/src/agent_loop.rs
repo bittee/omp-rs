@@ -1,0 +1,1101 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use omp_core::config::{ModelEndpoint, ModelRole, TieredModelConfig, WireProtocol};
+use omp_core::error::{OmpError, Result};
+use omp_core::protocol::{AgentEvent, UiCommand};
+use omp_core::session::{SessionStore, TurnRole};
+use omp_core::tool::{ToolContext, ToolOutput};
+use omp_core::vfs::TimeTravelStore;
+use omp_core::workflow::CapabilityMask;
+use omp_llm::{
+    ClientConfig, PrefixLockedRequestBuilder, RoutingContext, StreamEvent, StreamOutcome,
+    TailDelta, TieredRouter, TokenUsage, ToolCallRecord, TtsrWatcher, TurnPhase,
+};
+use omp_search::{RepoMapConfig, build_repo_map};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinSet;
+
+use crate::tools_impl::CoreToolRegistry;
+
+const DEFAULT_SYSTEM_PROMPT: &str = "You are omp-rs, a fast precision coding agent. \
+Use the 6 frozen core tools (`read`, `hash_edit`, `search`, `exec`, `load_toolset`, `subagent`). \
+Always read files with Hashline anchors before editing, prefer `hash_edit` over shell text rewriting, \
+and mount specialized power toolsets (`boat`, `dap`, `kernel`, `browser`, `ssh`, `memory`, `docs`) lazily via `load_toolset`.";
+
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+const DEFAULT_MAX_TOOL_ITERATIONS: usize = 24;
+const DEFAULT_MAX_TTSR_RETRIES: usize = 3;
+
+/// Configuration for [`AgentRuntime`].
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub workspace_root: PathBuf,
+    pub session_db_path: Option<PathBuf>,
+    pub resume_session_id: Option<String>,
+    pub speculative: bool,
+    pub system_prompt: String,
+    pub model_override: Option<String>,
+    pub models: TieredModelConfig,
+    pub max_tokens: u32,
+    pub max_tool_iterations: usize,
+    pub forced_role: Option<ModelRole>,
+}
+
+impl AgentConfig {
+    /// Builds an [`AgentConfig`] anchored at `workspace_root` with optional env overrides.
+    pub fn from_env(workspace_root: impl AsRef<Path>) -> Self {
+        let mut models = TieredModelConfig::default();
+
+        // Allow standard env overrides while preserving default tiered endpoints.
+        if std::env::var(&models.coder.api_key_env)
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+            && std::env::var("OPENAI_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            models.coder.api_key_env = "OPENAI_API_KEY".to_string();
+            models.explorer.api_key_env = "OPENAI_API_KEY".to_string();
+        }
+        if let Ok(base) =
+            std::env::var("OMP_BASE_URL").or_else(|_| std::env::var("OPENAI_BASE_URL"))
+        {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                models.coder.base_url = trimmed.to_string();
+                models.explorer.base_url = trimmed.to_string();
+            }
+        }
+        if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                models.advisor.base_url = trimmed.to_string();
+            }
+        }
+        if let Ok(model) = std::env::var("OMP_MODEL") {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                apply_model_override(&mut models.coder, trimmed);
+            }
+        }
+
+        Self {
+            workspace_root: workspace_root.as_ref().to_path_buf(),
+            session_db_path: None,
+            resume_session_id: None,
+            speculative: false,
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            model_override: None,
+            models,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
+            forced_role: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_model_override(mut self, model: Option<String>) -> Self {
+        if let Some(m) = model {
+            apply_model_override(&mut self.models.coder, &m);
+            self.model_override = Some(m);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_db(mut self, path: Option<PathBuf>) -> Self {
+        self.session_db_path = path;
+        self
+    }
+
+    #[must_use]
+    pub fn with_speculative(mut self, speculative: bool) -> Self {
+        self.speculative = speculative;
+        self
+    }
+}
+
+fn apply_model_override(endpoint: &mut ModelEndpoint, model: &str) {
+    endpoint.model = model.to_string();
+    let lower = model.to_ascii_lowercase();
+    if lower.starts_with("claude") {
+        endpoint.provider = "anthropic".to_string();
+        endpoint.base_url = "https://api.anthropic.com/v1".to_string();
+        endpoint.api_key_env = "ANTHROPIC_API_KEY".to_string();
+        endpoint.wire = WireProtocol::AnthropicMessages;
+    } else if lower.starts_with("gemini") {
+        endpoint.provider = "gemini".to_string();
+        endpoint.base_url = "https://generativelanguage.googleapis.com/v1beta".to_string();
+        endpoint.api_key_env = "GEMINI_API_KEY".to_string();
+        endpoint.wire = WireProtocol::GeminiGenerate;
+    }
+}
+
+/// Summary telemetry produced by running a prompt turn to completion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptTurnReport {
+    pub session_id: String,
+    pub prefix_blake3: String,
+    pub turns_executed: usize,
+    pub final_text: String,
+    pub stop_reason: String,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_output_tokens: u64,
+    pub kv_cache_hit_pct: f64,
+    pub stream_ahead_dispatched: usize,
+    pub stream_ahead_overlap_ms: f64,
+    pub ttsr_aborts: usize,
+    pub mutated_files: Vec<PathBuf>,
+}
+
+/// Sink abstraction for emitting [`AgentEvent`]s into TUI, NDJSON, ACP, or test collectors.
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: AgentEvent);
+}
+
+/// Crossbeam-backed sink used by `omp-tui`.
+pub struct CrossbeamEventSink {
+    pub tx: crossbeam_channel::Sender<AgentEvent>,
+}
+
+impl EventSink for CrossbeamEventSink {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.tx.send(event);
+    }
+}
+
+/// Tokio MPSC-backed sink used by JSON/RPC/ACP/text streams.
+pub struct TokioEventSink {
+    pub tx: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl EventSink for TokioEventSink {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.tx.send(event);
+    }
+}
+
+struct DispatchedReadResult {
+    call_id: String,
+    tool_name: String,
+    dispatched_at: Instant,
+    elapsed_ms: f64,
+    output: Result<ToolOutput>,
+}
+
+struct TurnCheckpoint {
+    previous_node_id: Option<String>,
+    builder_turn_len: usize,
+}
+
+/// Stream-ahead agent loop integrating `omp-llm`, `CoreToolRegistry`, `SessionStore`, and `TimeTravelStore`.
+pub struct AgentRuntime {
+    config: AgentConfig,
+    tools: Arc<CoreToolRegistry>,
+    session_store: SessionStore,
+    session_id: String,
+    time_travel: Option<Arc<Mutex<TimeTravelStore>>>,
+    prefix_builder: PrefixLockedRequestBuilder,
+    baseline_prefix_blake3: String,
+    router: TieredRouter,
+    ttsr: TtsrWatcher,
+    checkpoints: Vec<TurnCheckpoint>,
+    turn_counter: usize,
+    consecutive_failures: usize,
+    abort_flag: Arc<AtomicBool>,
+    abort_notify: Arc<Notify>,
+}
+
+impl AgentRuntime {
+    /// Creates a new [`AgentRuntime`] with frozen static repo map + KV-cache prefix lock.
+    pub fn new(
+        config: AgentConfig,
+        tools: Arc<CoreToolRegistry>,
+        router: TieredRouter,
+    ) -> Result<Self> {
+        let map_cfg = RepoMapConfig::new(&config.workspace_root, 1500);
+        let static_repo_map = build_repo_map(&map_cfg)
+            .map(|m| m.rendered)
+            .unwrap_or_default();
+
+        let prefix_builder =
+            PrefixLockedRequestBuilder::new(&config.system_prompt, static_repo_map);
+        let baseline_prefix_blake3 = prefix_builder.prefix_blake3().to_string();
+
+        let session_store = match &config.session_db_path {
+            Some(path) => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                SessionStore::open(path)?
+            }
+            None => SessionStore::open_in_memory()?,
+        };
+
+        let session_id = match &config.resume_session_id {
+            Some(existing) => existing.clone(),
+            None => session_store.create_session(&baseline_prefix_blake3)?,
+        };
+
+        let mut runtime = Self {
+            time_travel: tools.state().time_travel.clone(),
+            config,
+            tools,
+            session_store,
+            session_id,
+            prefix_builder,
+            baseline_prefix_blake3,
+            router,
+            ttsr: TtsrWatcher::with_default_coding_rules()?,
+            checkpoints: Vec::new(),
+            turn_counter: 0,
+            consecutive_failures: 0,
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            abort_notify: Arc::new(Notify::new()),
+        };
+
+        if runtime.config.resume_session_id.is_some() {
+            let lineage = runtime.session_store.active_lineage(&runtime.session_id)?;
+            runtime.prefix_builder.sync_from_lineage(&lineage)?;
+        }
+
+        Ok(runtime)
+    }
+
+    /// Creates an [`AgentRuntime`] using default `TieredRouter::from_config(&config.models)`.
+    pub fn with_default_router(config: AgentConfig, tools: Arc<CoreToolRegistry>) -> Result<Self> {
+        let router = TieredRouter::from_config(&config.models)?;
+        Self::new(config, tools, router)
+    }
+
+    /// Helper for building a [`TieredRouter`] where all 3 tiers point at explicit `ClientConfig`s.
+    pub fn router_from_single_client(client: ClientConfig) -> Result<TieredRouter> {
+        TieredRouter::with_client_configs(client.clone(), client.clone(), client)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn prefix_blake3(&self) -> &str {
+        &self.baseline_prefix_blake3
+    }
+
+    pub fn abort_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.abort_notify)
+    }
+
+    pub fn request_abort(&self) {
+        self.abort_flag.store(true, Ordering::Release);
+        self.abort_notify.notify_waiters();
+    }
+
+    pub fn session_store(&self) -> &SessionStore {
+        &self.session_store
+    }
+
+    pub fn prefix_builder(&self) -> &PrefixLockedRequestBuilder {
+        &self.prefix_builder
+    }
+
+    /// Rewinds both `SessionStore` and `PrefixLockedRequestBuilder` (plus `TimeTravelStore` if set)
+    /// to the checkpoint prior to the last user prompt.
+    pub fn rewind_last_turn(&mut self) -> Result<bool> {
+        let Some(cp) = self.checkpoints.pop() else {
+            return Ok(false);
+        };
+        if let Some(node_id) = &cp.previous_node_id {
+            self.session_store.rewind_to(&self.session_id, node_id)?;
+            if let Some(tt) = &self.time_travel {
+                let _ = tt.lock().rewind_to_session_node(node_id);
+            }
+        }
+        self.prefix_builder = self.prefix_builder.fork_at(cp.builder_turn_len)?;
+        self.prefix_builder.assert_prefix_invariant()?;
+        Ok(true)
+    }
+
+    /// Executes a user prompt through the multi-turn stream-ahead agent loop until final text answer.
+    #[allow(clippy::too_many_lines)]
+    pub async fn run_prompt(
+        &mut self,
+        user_prompt: &str,
+        sink: &dyn EventSink,
+    ) -> Result<PromptTurnReport> {
+        self.abort_flag.store(false, Ordering::Release);
+        self.ttsr.reset_all();
+        self.sync_mounted_toolsets_into_builder()?;
+
+        let prev_head = self
+            .session_store
+            .active_lineage(&self.session_id)?
+            .last()
+            .map(|n| n.id.clone());
+        let builder_len_before = self.prefix_builder.turns().len();
+        self.checkpoints.push(TurnCheckpoint {
+            previous_node_id: prev_head,
+            builder_turn_len: builder_len_before,
+        });
+
+        let masked_prompt = self.tools.state().mask_text(user_prompt);
+        let user_node = self.session_store.append_node(
+            &self.session_id,
+            TurnRole::User,
+            &masked_prompt,
+            None,
+        )?;
+        self.prefix_builder.append_user(masked_prompt)?;
+
+        if let Some(tt) = &self.time_travel {
+            let vfs = self.tools.state().vfs.read();
+            let _ = tt
+                .lock()
+                .capture_vfs(&vfs, "before_turn", Some(&user_node.id));
+        }
+
+        let mut tail_delta = TailDelta::new();
+        let mut total_input_tokens = 0u64;
+        let mut total_cached_tokens = 0u64;
+        let mut total_output_tokens = 0u64;
+        let mut stream_ahead_dispatched = 0usize;
+        let mut stream_ahead_overlap_ms = 0.0f64;
+        let mut ttsr_aborts = 0usize;
+        let mut mutated_files_all = BTreeSet::new();
+        let mut turns_executed = 0usize;
+        let mut final_text = String::new();
+        let mut final_stop_reason = "stop".to_string();
+
+        let tool_ctx = ToolContext {
+            workspace_root: self.config.workspace_root.clone(),
+            session_id: self.session_id.clone(),
+        };
+
+        for iteration in 0..self.config.max_tool_iterations {
+            if self.abort_flag.load(Ordering::Acquire) {
+                sink.emit(AgentEvent::TurnFinished {
+                    stop_reason: "aborted".to_string(),
+                });
+                final_stop_reason = "aborted".to_string();
+                break;
+            }
+
+            self.turn_counter += 1;
+            turns_executed += 1;
+            self.sync_mounted_toolsets_into_builder()?;
+            self.prefix_builder.assert_prefix_invariant()?;
+
+            let locked_req = self.prefix_builder.build(&tail_delta)?;
+            locked_req.assert_prefix_matches(&self.baseline_prefix_blake3)?;
+
+            let routing_ctx = RoutingContext {
+                phase: Some(if iteration == 0 && self.consecutive_failures == 0 {
+                    TurnPhase::Implementation
+                } else if self.consecutive_failures >= 2 {
+                    TurnPhase::RecoveryAfterFailure
+                } else {
+                    TurnPhase::Implementation
+                }),
+                consecutive_failures: self.consecutive_failures,
+                forced_role: self.config.forced_role,
+                ..RoutingContext::default()
+            };
+            let selected_decision = self.router.select_role(&routing_ctx);
+            let active_role = selected_decision.role;
+            let active_mask = if active_role == ModelRole::Coder {
+                CapabilityMask::ALL
+            } else {
+                CapabilityMask::for_role(active_role)
+            };
+
+            sink.emit(AgentEvent::TurnStarted {
+                turn_index: self.turn_counter,
+                model: selected_decision.endpoint.model.clone(),
+            });
+
+            let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(128);
+            let mut read_join_set: JoinSet<DispatchedReadResult> = JoinSet::new();
+            let mut early_dispatched_ids = BTreeSet::new();
+            let mut preflighted_ids = BTreeSet::new();
+            let mut earliest_dispatch: Option<Instant> = None;
+
+            let router_ref = &mut self.router;
+            let ttsr_ref = &mut self.ttsr;
+            let abort_notify = Arc::clone(&self.abort_notify);
+            let max_tokens = self.config.max_tokens;
+            let tools_ref = Arc::clone(&self.tools);
+            let ctx_ref = &tool_ctx;
+
+            let stream_fut = async {
+                tokio::select! {
+                    biased;
+                    () = abort_notify.notified() => {
+                        Err(OmpError::Session("stream aborted by user".to_string()))
+                    }
+                    res = async {
+                        let tx = stream_tx;
+                        router_ref
+                            .stream_turn(&routing_ctx, &locked_req, max_tokens, Some(ttsr_ref), Some(&tx))
+                            .await
+                    } => res
+                }
+            };
+
+            let consumer_fut = async {
+                while let Some(ev) = stream_rx.recv().await {
+                    match ev {
+                        StreamEvent::TextDelta { text } => {
+                            sink.emit(AgentEvent::TextDelta { text });
+                        }
+                        StreamEvent::ToolCallStarted { call_id, name, .. } => {
+                            if tools_ref.is_read_only(&name) {
+                                sink.emit(AgentEvent::ToolPreflightStarted {
+                                    call_id,
+                                    tool_name: name,
+                                });
+                            }
+                        }
+                        StreamEvent::ToolCallDelta {
+                            call_id,
+                            name,
+                            accumulated_arguments,
+                            ..
+                        } => {
+                            if tools_ref.is_read_only(&name) && preflighted_ids.insert(call_id) {
+                                tools_ref
+                                    .preflight(&name, ctx_ref, &accumulated_arguments)
+                                    .await;
+                            }
+                        }
+                        StreamEvent::ToolCallReady(ready) => {
+                            if tools_ref.is_read_only(&ready.name)
+                                && early_dispatched_ids.insert(ready.call_id.clone())
+                            {
+                                let dispatched_at = Instant::now();
+                                if earliest_dispatch.is_none() {
+                                    earliest_dispatch = Some(dispatched_at);
+                                }
+                                let tools_clone = Arc::clone(&tools_ref);
+                                let ctx_clone = ctx_ref.clone();
+                                let call_id = ready.call_id.clone();
+                                let tool_name = ready.name.clone();
+                                let args = ready.arguments.clone();
+                                read_join_set.spawn(async move {
+                                    let t0 = Instant::now();
+                                    let output = tools_clone
+                                        .execute_with_mask(
+                                            &tool_name,
+                                            &ctx_clone,
+                                            call_id.clone(),
+                                            args,
+                                            active_role,
+                                            active_mask,
+                                        )
+                                        .await;
+                                    DispatchedReadResult {
+                                        call_id,
+                                        tool_name,
+                                        dispatched_at,
+                                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                        output,
+                                    }
+                                });
+                            }
+                        }
+                        StreamEvent::ThinkingDelta { .. }
+                        | StreamEvent::Usage(_)
+                        | StreamEvent::Done { .. }
+                        | StreamEvent::Error { .. } => {}
+                    }
+                }
+            };
+
+            let (stream_result, ()) = tokio::join!(stream_fut, consumer_fut);
+            let stream_ended_at = Instant::now();
+
+            let (_decision, outcome) = match stream_result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    read_join_set.abort_all();
+                    while read_join_set.join_next().await.is_some() {}
+                    sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    });
+                    return Err(err);
+                }
+            };
+
+            match outcome {
+                StreamOutcome::TtsrAborted { trigger, .. } => {
+                    read_join_set.abort_all();
+                    while read_join_set.join_next().await.is_some() {}
+                    ttsr_aborts += 1;
+                    TtsrWatcher::reinject_into_tail(&mut tail_delta, &trigger);
+                    self.ttsr.reset_stream_buffers();
+                    if ttsr_aborts > DEFAULT_MAX_TTSR_RETRIES {
+                        let msg = format!(
+                            "TTSR aborted {ttsr_aborts} times on rule '{}'",
+                            trigger.rule_id
+                        );
+                        sink.emit(AgentEvent::Error {
+                            message: msg.clone(),
+                        });
+                        return Err(OmpError::Provider {
+                            provider: "ttsr".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+                StreamOutcome::Completed {
+                    text,
+                    tool_calls,
+                    usage,
+                    stop_reason,
+                    ..
+                } => {
+                    // Reset ephemeral tail delta for next turn (mounted toolsets persist in prefix_builder).
+                    tail_delta = TailDelta::new();
+                    record_usage_metrics(
+                        sink,
+                        &usage,
+                        &mut total_input_tokens,
+                        &mut total_cached_tokens,
+                        &mut total_output_tokens,
+                    );
+
+                    // Collect early stream-ahead read-only tool outputs.
+                    let mut early_outputs: HashMap<String, ToolOutput> = HashMap::new();
+                    let mut turn_had_error = false;
+
+                    while let Some(joined) = read_join_set.join_next().await {
+                        match joined {
+                            Ok(res) => {
+                                stream_ahead_dispatched += 1;
+                                let finished_at = Instant::now();
+                                let overlap = stream_ended_at
+                                    .min(finished_at)
+                                    .saturating_duration_since(res.dispatched_at)
+                                    .as_secs_f64()
+                                    * 1000.0;
+                                stream_ahead_overlap_ms += overlap;
+
+                                let out = normalize_tool_result(
+                                    &res.call_id,
+                                    &res.tool_name,
+                                    res.output,
+                                    self.tools.state(),
+                                );
+                                if out.is_error {
+                                    turn_had_error = true;
+                                }
+                                sink.emit(AgentEvent::ToolCompleted {
+                                    call_id: res.call_id.clone(),
+                                    tool_name: res.tool_name,
+                                    elapsed_ms: res.elapsed_ms,
+                                    is_error: out.is_error,
+                                });
+                                early_outputs.insert(res.call_id, out);
+                            }
+                            Err(join_err) => {
+                                turn_had_error = true;
+                                sink.emit(AgentEvent::Error {
+                                    message: format!("read-only tool task failed: {join_err}"),
+                                });
+                            }
+                        }
+                    }
+
+                    // Persist assistant turn + tool calls into SessionStore and PrefixLockedRequestBuilder.
+                    let records: Vec<ToolCallRecord> = tool_calls
+                        .iter()
+                        .map(|tc| ToolCallRecord {
+                            id: tc.call_id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_raw.clone(),
+                        })
+                        .collect();
+                    let masked_text = self.tools.state().mask_text(&text);
+                    let calls_json = if records.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&records)?)
+                    };
+                    self.session_store.append_node(
+                        &self.session_id,
+                        TurnRole::Assistant,
+                        &masked_text,
+                        calls_json.as_deref(),
+                    )?;
+                    self.prefix_builder
+                        .append_assistant(masked_text.clone(), records)?;
+
+                    if tool_calls.is_empty() {
+                        final_text = masked_text;
+                        final_stop_reason.clone_from(&stop_reason);
+                        sink.emit(AgentEvent::TurnFinished { stop_reason });
+                        break;
+                    }
+
+                    // Execute any remaining (mutating or non-early) tool calls in deterministic order.
+                    let mut ordered_outputs = Vec::with_capacity(tool_calls.len());
+                    for tc in &tool_calls {
+                        if let Some(already) = early_outputs.remove(&tc.call_id) {
+                            ordered_outputs.push(already);
+                            continue;
+                        }
+                        let t0 = Instant::now();
+                        let res = self
+                            .tools
+                            .execute_with_mask(
+                                &tc.name,
+                                &tool_ctx,
+                                tc.call_id.clone(),
+                                tc.arguments.clone(),
+                                active_role,
+                                active_mask,
+                            )
+                            .await;
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let out =
+                            normalize_tool_result(&tc.call_id, &tc.name, res, self.tools.state());
+                        if out.is_error {
+                            turn_had_error = true;
+                        }
+                        for path in &out.mutated_files {
+                            mutated_files_all.insert(path.clone());
+                        }
+                        sink.emit(AgentEvent::ToolCompleted {
+                            call_id: out.call_id.clone(),
+                            tool_name: out.tool_name.clone(),
+                            elapsed_ms,
+                            is_error: out.is_error,
+                        });
+                        ordered_outputs.push(out);
+                    }
+
+                    if turn_had_error {
+                        self.consecutive_failures += 1;
+                    } else {
+                        self.consecutive_failures = 0;
+                    }
+
+                    for out in ordered_outputs {
+                        let masked_out = self.tools.state().mask_text(&out.content);
+                        self.session_store.append_node(
+                            &self.session_id,
+                            TurnRole::ToolResult,
+                            &masked_out,
+                            None,
+                        )?;
+                        self.prefix_builder.append_tool_result(
+                            out.call_id,
+                            out.tool_name,
+                            masked_out,
+                        )?;
+                    }
+
+                    self.sync_mounted_toolsets_into_builder()?;
+                    if let Some(tt) = &self.time_travel
+                        && !mutated_files_all.is_empty()
+                    {
+                        let head = self
+                            .session_store
+                            .active_lineage(&self.session_id)?
+                            .last()
+                            .map(|n| n.id.clone());
+                        let vfs = self.tools.state().vfs.read();
+                        let _ = tt.lock().capture_vfs(&vfs, "after_tools", head.as_deref());
+                    }
+                }
+            }
+        }
+
+        let kv_cache_hit_pct = if total_input_tokens == 0 {
+            0.0
+        } else {
+            (total_cached_tokens as f64 / total_input_tokens as f64) * 100.0
+        };
+
+        Ok(PromptTurnReport {
+            session_id: self.session_id.clone(),
+            prefix_blake3: self.baseline_prefix_blake3.clone(),
+            turns_executed,
+            final_text,
+            stop_reason: final_stop_reason,
+            total_input_tokens,
+            total_cached_tokens,
+            total_output_tokens,
+            kv_cache_hit_pct,
+            stream_ahead_dispatched,
+            stream_ahead_overlap_ms,
+            ttsr_aborts,
+            mutated_files: mutated_files_all.into_iter().collect(),
+        })
+    }
+
+    /// Interactive event loop handling [`UiCommand`]s from TUI or RPC bridges.
+    pub async fn run_command_loop(
+        &mut self,
+        cmd_rx: crossbeam_channel::Receiver<UiCommand>,
+        sink: &dyn EventSink,
+    ) -> Result<()> {
+        loop {
+            let cmd = tokio::task::spawn_blocking({
+                let rx = cmd_rx.clone();
+                move || rx.recv()
+            })
+            .await
+            .map_err(|e| OmpError::Session(format!("command recv join error: {e}")))?;
+
+            match cmd {
+                Ok(UiCommand::SubmitPrompt { text }) => {
+                    if let Err(err) = self.run_prompt(&text, sink).await {
+                        sink.emit(AgentEvent::Error {
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Ok(UiCommand::RewindLastTurn) => {
+                    if let Err(err) = self.rewind_last_turn() {
+                        sink.emit(AgentEvent::Error {
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Ok(UiCommand::AbortStream) => {
+                    self.request_abort();
+                }
+                Ok(UiCommand::Quit) | Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_mounted_toolsets_into_builder(&mut self) -> Result<()> {
+        let mounted: Vec<(String, String)> = {
+            let guard = self.tools.state().mounted_toolsets.read();
+            guard
+                .iter()
+                .map(|(name, spec)| (name.clone(), spec.summary.clone()))
+                .collect()
+        };
+        for (name, summary) in mounted {
+            if !self.prefix_builder.mounted_toolsets().contains_key(&name) {
+                self.prefix_builder
+                    .mount_toolset(&name, Some(summary), None)?;
+            }
+        }
+        self.prefix_builder.assert_prefix_invariant()
+    }
+}
+
+fn record_usage_metrics(
+    sink: &dyn EventSink,
+    usage: &TokenUsage,
+    total_input: &mut u64,
+    total_cached: &mut u64,
+    total_output: &mut u64,
+) {
+    *total_input = total_input.saturating_add(usage.input_tokens);
+    *total_cached = total_cached.saturating_add(usage.cached_tokens);
+    *total_output = total_output.saturating_add(usage.output_tokens);
+    sink.emit(AgentEvent::TurnMetrics {
+        input_tokens: usage.input_tokens,
+        cached_tokens: usage.cached_tokens,
+        output_tokens: usage.output_tokens,
+        kv_cache_hit_pct: usage.kv_cache_hit_pct(),
+    });
+}
+
+fn normalize_tool_result(
+    call_id: &str,
+    tool_name: &str,
+    result: Result<ToolOutput>,
+    state: &crate::tools_impl::ToolRuntimeState,
+) -> ToolOutput {
+    match result {
+        Ok(mut out) => {
+            out.content = state.mask_text(&out.content);
+            out
+        }
+        Err(err) => ToolOutput {
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            content: state.mask_text(&err.to_string()),
+            is_error: true,
+            mutated_files: Vec::new(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omp_core::tool::line_hash3;
+    use std::fs;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct CollectSink {
+        events: StdMutex<Vec<AgentEvent>>,
+    }
+
+    impl EventSink for CollectSink {
+        fn emit(&self, event: AgentEvent) {
+            self.events.lock().expect("lock").push(event);
+        }
+    }
+
+    struct MockSseScript {
+        chunks: Vec<(u64, String)>,
+    }
+
+    async fn spawn_sse_server(
+        scripts: Vec<MockSseScript>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for script in scripts {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req_buf = Vec::new();
+                let mut tmp = [0_u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        while req_buf.len() < body_start + content_len {
+                            let m = stream.read(&mut tmp).await.expect("read body");
+                            if m == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&tmp[..m]);
+                        }
+                        bodies.push(String::from_utf8_lossy(&req_buf[body_start..]).to_string());
+                        break;
+                    }
+                }
+
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                stream.write_all(header.as_bytes()).await.expect("hdr");
+                for (delay_ms, chunk) in script.chunks {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    stream.write_all(chunk.as_bytes()).await.expect("chunk");
+                    stream.flush().await.expect("flush");
+                }
+            }
+            bodies
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    use std::time::Duration;
+
+    fn openai_tool_chunk(idx: usize, id: Option<&str>, name: Option<&str>, args: &str) -> String {
+        let tc = match (id, name) {
+            (Some(cid), Some(n)) => serde_json::json!({
+                "index": idx,
+                "id": cid,
+                "type": "function",
+                "function": { "name": n, "arguments": args }
+            }),
+            _ => serde_json::json!({
+                "index": idx,
+                "function": { "arguments": args }
+            }),
+        };
+        let payload = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": [tc] }
+            }]
+        });
+        format!("data: {payload}\n\n")
+    }
+
+    fn openai_done_chunk(reason: &str, input: u64, cached: u64, output: u64) -> String {
+        let payload = serde_json::json!({
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }],
+            "usage": {
+                "prompt_tokens": input,
+                "completion_tokens": output,
+                "prompt_tokens_details": { "cached_tokens": cached }
+            }
+        });
+        format!("data: {payload}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stream_ahead_early_read_dispatch_ttsr_and_kv_prefix_lock_work_end_to_end() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file_path = temp.path().join("src.rs");
+        fs::write(&file_path, "pub fn val() -> i32 {\n    1\n}\n").expect("write");
+        let h2 = line_hash3("    1");
+
+        // Turn 1: Triggers TTSR with `sed -i` -> aborted mid-stream before exec!
+        // Turn 2: Emits read tool call #0 (balanced early!), sleeps 40ms while prose streams,
+        //         then emits load_toolset("docs") call #1.
+        // Turn 3: Emits hash_edit call #2 fixing line 2.
+        // Turn 4: Emits final assistant text.
+        let (base_url, srv) = spawn_sse_server(vec![
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("call_bad"),
+                            Some("exec"),
+                            r#"{"command":"sed -i 's/1/2/' src.rs"}"#,
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 500, 0, 20)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(0, Some("call_read"), Some("read"), r#"{"path":"src.rs"}"#),
+                    ),
+                    // Simulate remaining LLM stream tail while read executes concurrently.
+                    (
+                        45,
+                        openai_tool_chunk(
+                            1,
+                            Some("call_mount"),
+                            Some("load_toolset"),
+                            r#"{"toolset":"docs"}"#,
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 1000, 900, 35)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("call_edit"),
+                            Some("hash_edit"),
+                            &format!(
+                                r#"{{"path":"src.rs","edits":[{{"start_anchor":"2:{h2}","replacement":"    2"}}]}}"#
+                            ),
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 1200, 1100, 40)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        format!(
+                            "data: {}\n\n",
+                            serde_json::json!({
+                                "choices": [{"index": 0, "delta": {"content": "Updated val() to 2."}}]
+                            })
+                        ),
+                    ),
+                    (0, openai_done_chunk("stop", 1300, 1220, 15)),
+                ],
+            },
+        ])
+        .await;
+
+        let endpoint = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "gpt-5.2-codex".to_string(),
+            base_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let client_cfg = ClientConfig::with_api_key(&endpoint, "mock-key");
+        let router = AgentRuntime::router_from_single_client(client_cfg).expect("router");
+
+        let state =
+            Arc::new(crate::tools_impl::ToolRuntimeState::new(temp.path(), false).expect("state"));
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let cfg = AgentConfig::from_env(temp.path());
+        let mut runtime = AgentRuntime::new(cfg, registry, router).expect("runtime");
+        let baseline_hash = runtime.prefix_blake3().to_string();
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Update src.rs to return 2", &sink)
+            .await
+            .expect("run_prompt");
+
+        assert_eq!(report.ttsr_aborts, 1);
+        assert!(report.stream_ahead_dispatched >= 1);
+        assert!(
+            report.stream_ahead_overlap_ms > 0.0,
+            "expected stream-ahead overlap > 0ms, got {}",
+            report.stream_ahead_overlap_ms
+        );
+        assert_eq!(report.prefix_blake3, baseline_hash);
+        assert_eq!(report.final_text, "Updated val() to 2.");
+        assert!(
+            fs::read_to_string(&file_path)
+                .expect("read")
+                .contains("    2")
+        );
+
+        {
+            let events = sink.events.lock().expect("events");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ToolPreflightStarted { tool_name, .. } if tool_name == "read"))
+            );
+        }
+
+        // Verify SessionStore persisted turns and rewind restores cleanly.
+        let lineage_before = runtime
+            .session_store()
+            .active_lineage(runtime.session_id())
+            .expect("lineage");
+        assert!(lineage_before.len() >= 4);
+        assert!(runtime.rewind_last_turn().expect("rewind"));
+        assert_eq!(runtime.prefix_builder().prefix_blake3(), baseline_hash);
+
+        let recorded_bodies = srv.await.expect("srv");
+        assert_eq!(recorded_bodies.len(), 4);
+        // Verify TTSR reinjection landed in TailDelta on retry (body #1).
+        assert!(recorded_bodies[1].contains("stream_rule_corrections"));
+        // Verify lazy toolset mount landed in TailDelta on turn #3 (body #2).
+        assert!(recorded_bodies[2].contains("mounted_toolsets"));
+        assert!(recorded_bodies[2].contains("docs"));
+    }
+}

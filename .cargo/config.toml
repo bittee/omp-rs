@@ -1,0 +1,5 @@
+[alias]
+eval-core = "run --release -p omp-eval --"
+
+[term]
+color = "always"

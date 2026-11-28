@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+*.swp
+*.swo
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.DS_Store
+Thumbs.db
