@@ -17,7 +17,7 @@ use omp_core::protocol::{AgentEvent, UiCommand};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 
-use crate::renderer::{SyncTerminal, TuiRenderer};
+use crate::renderer::{SyncTerminal, TuiRenderer, format_osc9_bell_notification};
 use crate::state::TuiState;
 
 /// Terminal or synthetic input events consumed by [`TuiRuntime`].
@@ -222,9 +222,14 @@ impl TuiRuntime {
                     config,
                     &thread_stop,
                     |s| {
-                        Ok(renderer
+                        let drawn = renderer
                             .render_synchronized(&mut sync_terminal, s)?
-                            .is_some())
+                            .is_some();
+                        if let Some(msg) = s.take_desktop_notification() {
+                            let osc = format_osc9_bell_notification(&msg);
+                            let _ = sync_terminal.writer().write_control_bytes(&osc);
+                        }
+                        Ok(drawn)
                     },
                 )
             })?;
@@ -296,9 +301,14 @@ pub fn run_terminal_tui(
         config,
         &stop_flag,
         |s| {
-            Ok(renderer
+            let drawn = renderer
                 .render_synchronized(&mut sync_terminal, s)?
-                .is_some())
+                .is_some();
+            if let Some(msg) = s.take_desktop_notification() {
+                let osc = format_osc9_bell_notification(&msg);
+                let _ = sync_terminal.writer().write_control_bytes(&osc);
+            }
+            Ok(drawn)
         },
     )?;
     Ok(outcome)
@@ -336,7 +346,7 @@ fn run_loop_with<I, F>(
 ) -> io::Result<RuntimeStats>
 where
     I: InputSource,
-    F: FnMut(&TuiState) -> io::Result<bool>,
+    F: FnMut(&mut TuiState) -> io::Result<bool>,
 {
     let frame_interval = config.frame_interval();
     let mut last_draw = Instant::now()

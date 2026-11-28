@@ -214,6 +214,10 @@ fn failed_task_result(task: &EvalTask, err: String) -> TaskResult {
         kv_cache_hit_rate_pct: 0.0,
         stream_ahead_overlap_ms: 0.0,
         prefix_hash_stable: false,
+        advisor_interventions: 0,
+        advisor_catches: 0,
+        loop_detections: 0,
+        estimated_cost_usd: 0.0,
         error: Some(err),
     }
 }
@@ -382,10 +386,14 @@ pub async fn run_task_scripted(task: &EvalTask) -> TaskResult {
             local_overhead_ms: total_wall_ms,
             total_wall_ms,
         },
-        tokens: summary.tokens,
+        tokens: summary.tokens.clone(),
         kv_cache_hit_rate_pct,
         stream_ahead_overlap_ms: summary.stream_ahead_overlap_ms,
         prefix_hash_stable: summary.prefix_stable,
+        advisor_interventions: 0,
+        advisor_catches: 0,
+        loop_detections: 0,
+        estimated_cost_usd: estimate_tokens_cost_usd(&summary.tokens),
         error,
     }
 }
@@ -394,6 +402,9 @@ struct LiveEvalSink {
     started_at: Instant,
     first_event_ms: Mutex<Option<f64>>,
     tool_exec_ms: Mutex<f64>,
+    advisor_interventions: Mutex<usize>,
+    advisor_catches: Mutex<usize>,
+    loop_detections: Mutex<usize>,
 }
 
 impl LiveEvalSink {
@@ -402,6 +413,9 @@ impl LiveEvalSink {
             started_at,
             first_event_ms: Mutex::new(None),
             tool_exec_ms: Mutex::new(0.0),
+            advisor_interventions: Mutex::new(0),
+            advisor_catches: Mutex::new(0),
+            loop_detections: Mutex::new(0),
         }
     }
 
@@ -422,9 +436,28 @@ impl EventSink for LiveEvalSink {
             AgentEvent::ToolCompleted { elapsed_ms, .. } => {
                 *self.tool_exec_ms.lock() += elapsed_ms;
             }
+            AgentEvent::AdvisorVerdict { passed, .. } => {
+                *self.advisor_interventions.lock() += 1;
+                if !passed {
+                    *self.advisor_catches.lock() += 1;
+                }
+            }
+            AgentEvent::LoopStallDetected { .. } => {
+                *self.loop_detections.lock() += 1;
+            }
             _ => {}
         }
     }
+}
+
+fn estimate_tokens_cost_usd(tokens: &TokenBreakdown) -> f64 {
+    let uncached = tokens
+        .input_tokens
+        .saturating_sub(tokens.cached_input_tokens) as f64;
+    (uncached * 2.0
+        + (tokens.cached_input_tokens as f64) * 0.2
+        + (tokens.output_tokens as f64) * 8.0)
+        / 1_000_000.0
 }
 
 fn build_live_client_config(config: &RunnerConfig) -> Result<ClientConfig> {
@@ -565,6 +598,19 @@ async fn run_task_live(task: &EvalTask, client_cfg: &ClientConfig) -> TaskResult
         kv_cache_hit_rate_pct: report.kv_cache_hit_pct,
         stream_ahead_overlap_ms: report.stream_ahead_overlap_ms,
         prefix_hash_stable: report.prefix_blake3 == baseline_hash,
+        advisor_interventions: report
+            .trace
+            .advisor_interventions
+            .max(*sink.advisor_interventions.lock()),
+        advisor_catches: report
+            .trace
+            .advisor_catches
+            .max(*sink.advisor_catches.lock()),
+        loop_detections: report
+            .trace
+            .loop_detections
+            .max(*sink.loop_detections.lock()),
+        estimated_cost_usd: report.trace.estimated_cost_usd,
         error,
     }
 }

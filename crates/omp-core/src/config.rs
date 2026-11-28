@@ -22,6 +22,20 @@ pub enum CommitAttribution {
 }
 
 impl CommitAttribution {
+    pub fn from_env() -> Self {
+        match std::env::var("OMP_COMMIT_ATTRIBUTION")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("co-authored-by" | "co_authored_by" | "coauthored") => Self::CoAuthoredBy,
+            Some("none" | "off" | "false") => Self::None,
+            _ => Self::AssistedBy,
+        }
+    }
+
     pub fn format_trailer(self, model: &str) -> Option<String> {
         match self {
             Self::AssistedBy => Some(format!("Assisted-by: omp-rs ({model})")),
@@ -29,6 +43,15 @@ impl CommitAttribution {
                 "Co-authored-by: omp-rs ({model}) <omp-rs@users.noreply.github.com>"
             )),
             Self::None => None,
+        }
+    }
+
+    /// Formats a full commit message appending the configured attribution trailer if enabled.
+    pub fn format_commit_message(self, subject: &str, model: &str) -> String {
+        let clean = subject.trim();
+        match self.format_trailer(model) {
+            Some(trailer) => format!("{clean}\n\n{trailer}"),
+            None => clean.to_string(),
         }
     }
 }

@@ -1,10 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use omp_core::config::{ModelEndpoint, ModelRole, TieredModelConfig, WireProtocol};
+use omp_core::config::{
+    CommitAttribution, ModelEndpoint, ModelRole, TieredModelConfig, WireProtocol,
+};
 use omp_core::error::{OmpError, Result};
 use omp_core::protocol::{AgentEvent, UiCommand};
 use omp_core::session::{SessionStore, TurnRole};
@@ -52,6 +54,7 @@ pub struct AgentConfig {
     pub enable_advisor_pre_finish_audit: bool,
     pub context_window_tokens: usize,
     pub auto_compact_threshold_pct: usize,
+    pub commit_attribution: CommitAttribution,
 }
 
 impl AgentConfig {
@@ -108,7 +111,14 @@ impl AgentConfig {
             enable_advisor_pre_finish_audit: true,
             context_window_tokens: 128_000,
             auto_compact_threshold_pct: 75,
+            commit_attribution: CommitAttribution::from_env(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_commit_attribution(mut self, attribution: CommitAttribution) -> Self {
+        self.commit_attribution = attribution;
+        self
     }
 
     #[must_use]
@@ -173,6 +183,57 @@ fn apply_model_override(endpoint: &mut ModelEndpoint, model: &str) {
     }
 }
 
+/// Per-role token breakdown captured in [`ExecutionTrace`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleTokenUsage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Per-prompt phase/intervention/cost telemetry trace attached to [`PromptTurnReport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecutionTrace {
+    pub wall_ms: f64,
+    pub ttft_ms: Option<f64>,
+    pub advisor_interventions: usize,
+    pub advisor_catches: usize,
+    pub loop_detections: usize,
+    pub compaction_count: usize,
+    pub per_role_tokens: BTreeMap<String, RoleTokenUsage>,
+    pub estimated_cost_usd: f64,
+}
+
+impl ExecutionTrace {
+    fn record_role(&mut self, role: ModelRole, usage: &TokenUsage, ttft_ms: Option<f64>) {
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = ttft_ms;
+        }
+        let key = format!("{role:?}").to_ascii_lowercase();
+        let entry = self.per_role_tokens.entry(key).or_default();
+        entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(usage.cached_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+    }
+
+    fn finalize_cost(&mut self) {
+        let mut usd = 0.0f64;
+        for (role, counts) in &self.per_role_tokens {
+            let (in_per_m, cached_per_m, out_per_m) = match role.as_str() {
+                "explorer" | "fast" => (0.15, 0.015, 0.60),
+                "advisor" => (3.00, 0.30, 15.00),
+                _ => (2.00, 0.20, 8.00),
+            };
+            let uncached_in = counts.input_tokens.saturating_sub(counts.cached_tokens) as f64;
+            usd += (uncached_in * in_per_m
+                + (counts.cached_tokens as f64) * cached_per_m
+                + (counts.output_tokens as f64) * out_per_m)
+                / 1_000_000.0;
+        }
+        self.estimated_cost_usd = usd;
+    }
+}
+
 /// Summary telemetry produced by running a prompt turn to completion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptTurnReport {
@@ -189,6 +250,7 @@ pub struct PromptTurnReport {
     pub stream_ahead_overlap_ms: f64,
     pub ttsr_aborts: usize,
     pub mutated_files: Vec<PathBuf>,
+    pub trace: ExecutionTrace,
 }
 
 /// Sink abstraction for emitting [`AgentEvent`]s into TUI, NDJSON, ACP, or test collectors.
@@ -490,6 +552,7 @@ impl AgentRuntime {
                 .capture_vfs(&vfs, "before_turn", Some(&user_node.id));
         }
 
+        let prompt_started_at = Instant::now();
         let mut tail_delta = TailDelta::new();
         populate_initial_tail_delta(
             &self.config.workspace_root,
@@ -510,6 +573,7 @@ impl AgentRuntime {
         let mut stall_guard = LoopStallGuard::default();
         let mut force_advisor_next_turn = false;
         let mut active_compaction_checkpoint: Option<String> = None;
+        let mut trace = ExecutionTrace::default();
         let mut final_text = String::new();
         let mut final_stop_reason = "stop".to_string();
 
@@ -543,6 +607,7 @@ impl AgentRuntime {
                 )
                 .await?
             {
+                trace.compaction_count += 1;
                 active_compaction_checkpoint = Some(new_cp);
             }
             self.prefix_builder.assert_prefix_invariant()?;
@@ -725,12 +790,14 @@ impl AgentRuntime {
                     tool_calls,
                     usage,
                     stop_reason,
+                    ttft_ms,
                     ..
                 } => {
                     // Reset ephemeral tail delta for next turn while keeping skills/context index.
                     let prev_diagnostics = std::mem::take(&mut tail_delta.diagnostics);
                     tail_delta = TailDelta::new();
                     refresh_tail_delta(&self.config.workspace_root, &self.tools, &mut tail_delta);
+                    trace.record_role(active_role, &usage, ttft_ms);
                     record_usage_metrics(
                         sink,
                         &usage,
@@ -820,6 +887,11 @@ impl AgentRuntime {
                                 )
                                 .await;
                             if let Ok((passed, summary, usage)) = audit_outcome {
+                                trace.advisor_interventions += 1;
+                                if !passed {
+                                    trace.advisor_catches += 1;
+                                }
+                                trace.record_role(ModelRole::Advisor, &usage, None);
                                 record_usage_metrics(
                                     sink,
                                     &usage,
@@ -951,7 +1023,7 @@ impl AgentRuntime {
                         .iter()
                         .map(|tc| (tc.call_id.as_str(), &tc.arguments))
                         .collect();
-                    apply_loop_stall_guard(
+                    let loops_added = apply_loop_stall_guard(
                         &mut stall_guard,
                         &ordered_outputs,
                         &call_args,
@@ -959,6 +1031,7 @@ impl AgentRuntime {
                         &mut force_advisor_next_turn,
                         sink,
                     );
+                    trace.loop_detections += loops_added;
 
                     for out in ordered_outputs {
                         let masked_out = self.tools.state().mask_text(&out.content);
@@ -996,6 +1069,8 @@ impl AgentRuntime {
         } else {
             (total_cached_tokens as f64 / total_input_tokens as f64) * 100.0
         };
+        trace.wall_ms = prompt_started_at.elapsed().as_secs_f64() * 1000.0;
+        trace.finalize_cost();
 
         Ok(PromptTurnReport {
             session_id: self.session_id.clone(),
@@ -1011,6 +1086,7 @@ impl AgentRuntime {
             stream_ahead_overlap_ms,
             ttsr_aborts,
             mutated_files: mutated_files_all.into_iter().collect(),
+            trace,
         })
     }
 
@@ -1426,7 +1502,8 @@ fn apply_loop_stall_guard(
     tail_delta: &mut TailDelta,
     force_advisor_next_turn: &mut bool,
     sink: &dyn EventSink,
-) {
+) -> usize {
+    let mut detections = 0usize;
     for out in ordered_outputs {
         if !out.is_error {
             continue;
@@ -1442,6 +1519,7 @@ fn apply_loop_stall_guard(
             .unwrap_or("-");
         let (signature, repeat_count) = guard.record_error(&out.tool_name, path_hint, &out.content);
         if repeat_count >= 2 {
+            detections += 1;
             sink.emit(AgentEvent::LoopStallDetected {
                 signature: signature.clone(),
                 repeat_count,
@@ -1462,6 +1540,7 @@ to diagnose repeated failures on `{}` ({path_hint}).",
             }
         }
     }
+    detections
 }
 
 fn build_deterministic_compaction_summary(turns: &[omp_llm::TurnMessage]) -> String {
@@ -2212,6 +2291,10 @@ mod tests {
         assert_eq!(bodies.len(), 6);
         assert_eq!(report.final_text, "Fixed math.rs to return 2.");
         assert!(fs::read_to_string(&target).expect("read").contains("    2"));
+        assert_eq!(report.trace.advisor_interventions, 2);
+        assert_eq!(report.trace.advisor_catches, 1);
+        assert!(report.trace.estimated_cost_usd > 0.0);
+        assert!(report.trace.per_role_tokens.contains_key("advisor"));
 
         let events = sink.events.lock().expect("events");
         let verdicts: Vec<bool> = events

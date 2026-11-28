@@ -456,6 +456,7 @@ pub struct TuiState {
     stream_started_at: Option<Instant>,
     turn_finished_at: Option<Instant>,
     stream_chars_this_turn: usize,
+    pending_desktop_notification: Option<String>,
 }
 
 impl Default for TuiState {
@@ -484,7 +485,13 @@ impl TuiState {
             stream_started_at: None,
             turn_finished_at: None,
             stream_chars_this_turn: 0,
+            pending_desktop_notification: None,
         }
+    }
+
+    /// Consumes and clears any queued desktop notification triggered by `TurnFinished`.
+    pub fn take_desktop_notification(&mut self) -> Option<String> {
+        self.pending_desktop_notification.take()
     }
 
     /// Monotonic generation counter incremented on every visible state change.
@@ -684,6 +691,8 @@ impl TuiState {
                 self.telemetry.is_streaming = false;
                 self.telemetry.last_stop_reason = Some(stop_reason.clone());
                 self.turn_finished_at = Some(now);
+                self.pending_desktop_notification =
+                    Some(format!("omp turn finished ({stop_reason})"));
                 self.finish_active_assistant_stream();
                 self.bump_generation();
             }

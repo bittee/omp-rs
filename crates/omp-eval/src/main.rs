@@ -101,6 +101,18 @@ async fn main() -> Result<()> {
         scorecard.mean_total_tokens
     );
     println!(
+        "Avg Turns / Task:         {:.2}",
+        scorecard.avg_turns_per_task
+    );
+    println!(
+        "Advisor Interventions:    {} (catches: {}) | Loop Detections: {}",
+        scorecard.advisor_interventions, scorecard.advisor_catches, scorecard.loop_detections
+    );
+    println!(
+        "Estimated Cost (USD):     ${:.4}",
+        scorecard.total_estimated_cost_usd
+    );
+    println!(
         "Mean Uncached Tokens:     {:.1}",
         scorecard.mean_uncached_tokens
     );

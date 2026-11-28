@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::unbounded;
-use omp_core::config::{BoatConfig, TieredModelConfig};
+use omp_core::config::{BoatConfig, CommitAttribution, TieredModelConfig};
 use omp_core::error::{OmpError, Result};
 use omp_core::permissions::PermissionsPolicy;
 use omp_core::protocol::{AgentEvent, UiCommand};
@@ -79,6 +79,10 @@ pub struct Cli {
     /// Fail closed on interactive approvals and destructive shell operations (headless/CI mode).
     #[arg(long = "non-interactive", alias = "yes")]
     pub non_interactive: bool,
+
+    /// Git commit attribution trailer style (`assisted-by`, `co-authored-by`, `none`).
+    #[arg(long = "commit-attribution")]
+    pub commit_attribution: Option<String>,
 
     /// Attach to a running `ompd` daemon (`--daemon` auto-discovers `.omp/ompd.json` or pass an endpoint).
     #[arg(long, value_name = "ENDPOINT", num_args = 0..=1, default_missing_value = "auto")]
@@ -1078,6 +1082,14 @@ pub fn execute_run_mode(
         .with_model_override(cli.model.clone())
         .with_session_db(session_db.clone())
         .with_speculative(cli.speculative);
+    if let Some(attr) = cli.commit_attribution.as_deref() {
+        let parsed = match attr.trim().to_ascii_lowercase().as_str() {
+            "co-authored-by" | "co_authored_by" | "coauthored" => CommitAttribution::CoAuthoredBy,
+            "none" | "off" => CommitAttribution::None,
+            _ => CommitAttribution::AssistedBy,
+        };
+        agent_cfg = agent_cfg.with_commit_attribution(parsed);
+    }
     agent_cfg.resume_session_id.clone_from(&cli.session);
 
     let mut state_builder =

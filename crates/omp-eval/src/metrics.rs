@@ -62,6 +62,14 @@ pub struct TaskResult {
     pub kv_cache_hit_rate_pct: f64,
     pub stream_ahead_overlap_ms: f64,
     pub prefix_hash_stable: bool,
+    #[serde(default)]
+    pub advisor_interventions: usize,
+    #[serde(default)]
+    pub advisor_catches: usize,
+    #[serde(default)]
+    pub loop_detections: usize,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
     pub error: Option<String>,
 }
 
@@ -73,6 +81,7 @@ pub struct EvalScorecard {
     pub task_count: usize,
     pub passed_count: usize,
     pub pass_at_1_pct: f64,
+    pub avg_turns_per_task: f64,
     pub median_wall_s: f64,
     pub p95_wall_s: f64,
     pub median_local_overhead_ms: f64,
@@ -85,6 +94,10 @@ pub struct EvalScorecard {
     pub mean_uncached_tokens: f64,
     pub mean_kv_cache_hit_rate_pct: f64,
     pub mean_stream_ahead_overlap_ms: f64,
+    pub advisor_interventions: usize,
+    pub advisor_catches: usize,
+    pub loop_detections: usize,
+    pub total_estimated_cost_usd: f64,
     pub prefix_invariants_preserved: bool,
     pub results: Vec<TaskResult>,
 }
@@ -160,6 +173,11 @@ pub fn compute_scorecard(
         / denom;
 
     let prefix_invariants_preserved = results.iter().all(|r| r.prefix_hash_stable);
+    let avg_turns_per_task = results.iter().map(|r| r.turns as f64).sum::<f64>() / denom;
+    let advisor_interventions = results.iter().map(|r| r.advisor_interventions).sum();
+    let advisor_catches = results.iter().map(|r| r.advisor_catches).sum();
+    let loop_detections = results.iter().map(|r| r.loop_detections).sum();
+    let total_estimated_cost_usd = results.iter().map(|r| r.estimated_cost_usd).sum();
 
     EvalScorecard {
         suite_name: suite_name.into(),
@@ -168,6 +186,7 @@ pub fn compute_scorecard(
         task_count,
         passed_count,
         pass_at_1_pct,
+        avg_turns_per_task,
         median_wall_s: percentile(&walls_s, 50.0),
         p95_wall_s: percentile(&walls_s, 95.0),
         median_local_overhead_ms: percentile(&overheads_ms, 50.0),
@@ -180,6 +199,10 @@ pub fn compute_scorecard(
         mean_uncached_tokens,
         mean_kv_cache_hit_rate_pct,
         mean_stream_ahead_overlap_ms,
+        advisor_interventions,
+        advisor_catches,
+        loop_detections,
+        total_estimated_cost_usd,
         prefix_invariants_preserved,
         results,
     }

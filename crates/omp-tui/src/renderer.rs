@@ -19,6 +19,17 @@ pub const SYNC_UPDATE_START: &[u8] = b"\x1b[?2026h";
 /// DEC private mode 2026: end synchronized terminal output update.
 pub const SYNC_UPDATE_END: &[u8] = b"\x1b[?2026l";
 
+/// Formats a safe OSC 9 desktop notification + BEL (`\x1b]9;<sanitized>\x07`),
+/// stripping any control characters to prevent terminal escape injection.
+pub fn format_osc9_bell_notification(message: &str) -> Vec<u8> {
+    let clean: String = message
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(160)
+        .collect();
+    format!("\x1b]9;{clean}\x07").into_bytes()
+}
+
 /// Wraps an already encoded terminal ANSI payload inside `\x1b[?2026h` ... `\x1b[?2026l`.
 pub fn wrap_synchronized_frame(payload: &[u8]) -> Vec<u8> {
     let mut out =
@@ -106,6 +117,19 @@ impl<W: Write> SyncFrameWriter<W> {
             .lock()
             .map_err(|_| io::Error::other("sync frame writer lock poisoned"))?;
         Ok(f(&guard.sink))
+    }
+
+    /// Writes an auxiliary control sequence (e.g. OSC 9 desktop notification) directly to the sink.
+    pub fn write_control_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("sync frame writer lock poisoned"))?;
+        guard.sink.write_all(bytes)?;
+        guard.sink.flush()
     }
 }
 
@@ -994,5 +1018,16 @@ mod tests {
         let frame2 = &all_bytes[prev_len..];
         assert!(frame2.starts_with(SYNC_UPDATE_START));
         assert!(frame2.ends_with(SYNC_UPDATE_END));
+    }
+
+    #[test]
+    fn osc9_bell_notification_strips_control_bytes() {
+        let bytes = format_osc9_bell_notification("done\x1b[31m\nnow");
+        assert!(bytes.starts_with(b"\x1b]9;"));
+        assert!(bytes.ends_with(b"\x07"));
+        let inner = &bytes[4..bytes.len() - 1];
+        assert!(!inner.contains(&b'\x1b'));
+        assert!(!inner.contains(&b'\n'));
+        assert_eq!(inner, b"done[31mnow");
     }
 }

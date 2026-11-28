@@ -89,12 +89,15 @@ jobs:
       - name: Build release binaries for ${{ matrix.target }}
         run: cargo build --release -p omp-cli -p omp-eval
 
-      - name: Stage release binaries
+      - name: Stage release binaries & smoke check
         shell: bash
         run: |
           mkdir -p dist
           cp "target/release/omp${{ matrix.ext }}" "dist/"
           cp "target/release/omp-eval${{ matrix.ext }}" "dist/"
+          "./dist/omp${{ matrix.ext }}" --version
+          "./dist/omp${{ matrix.ext }}" status --json >/dev/null
+          "./dist/omp${{ matrix.ext }}" repo-map --budget 400 >/dev/null
           ls -lh dist/
 
       - name: Upload cross-platform build artifacts

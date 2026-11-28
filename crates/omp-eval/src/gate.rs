@@ -215,6 +215,10 @@ mod tests {
                 kv_cache_hit_rate_pct: (cached_in as f64 / total_in as f64) * 100.0,
                 stream_ahead_overlap_ms: 150.0,
                 prefix_hash_stable: true,
+                advisor_interventions: 0,
+                advisor_catches: 0,
+                loop_detections: 0,
+                estimated_cost_usd: 0.0,
                 error: None,
             });
         }
