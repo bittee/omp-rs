@@ -1,10 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use omp_cli::agent_loop::{AgentConfig, AgentRuntime, EventSink};
+use omp_cli::tools_impl::{CoreToolRegistry, ToolRuntimeState};
+use omp_core::config::{ModelEndpoint, WireProtocol};
+use omp_core::protocol::AgentEvent;
+use omp_llm::ClientConfig;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
@@ -23,6 +30,8 @@ pub struct RunnerConfig {
     pub provider: String,
     pub model: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 impl Default for RunnerConfig {
@@ -31,6 +40,7 @@ impl Default for RunnerConfig {
             provider: "scripted".to_string(),
             model: None,
             endpoint: None,
+            api_key: None,
         }
     }
 }
@@ -380,25 +390,211 @@ pub async fn run_task_scripted(task: &EvalTask) -> TaskResult {
     }
 }
 
+struct LiveEvalSink {
+    started_at: Instant,
+    first_event_ms: Mutex<Option<f64>>,
+    tool_exec_ms: Mutex<f64>,
+}
+
+impl LiveEvalSink {
+    fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            first_event_ms: Mutex::new(None),
+            tool_exec_ms: Mutex::new(0.0),
+        }
+    }
+
+    fn record_ttft(&self) {
+        let mut guard = self.first_event_ms.lock();
+        if guard.is_none() {
+            *guard = Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+impl EventSink for LiveEvalSink {
+    fn emit(&self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextDelta { .. } | AgentEvent::ToolPreflightStarted { .. } => {
+                self.record_ttft();
+            }
+            AgentEvent::ToolCompleted { elapsed_ms, .. } => {
+                *self.tool_exec_ms.lock() += elapsed_ms;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_live_client_config(config: &RunnerConfig) -> Result<ClientConfig> {
+    let provider_key = config.provider.trim().to_ascii_lowercase();
+    let (wire, default_base, default_model, default_env) = match provider_key.as_str() {
+        "anthropic" => (
+            WireProtocol::AnthropicMessages,
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-6",
+            "ANTHROPIC_API_KEY",
+        ),
+        "gemini" => (
+            WireProtocol::GeminiGenerate,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-3-flash-preview",
+            "GEMINI_API_KEY",
+        ),
+        "deepseek" => (
+            WireProtocol::OpenAiChat,
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            "DEEPSEEK_API_KEY",
+        ),
+        "openrouter" => (
+            WireProtocol::OpenAiChat,
+            "https://openrouter.ai/api/v1",
+            "openai/gpt-5.2-codex",
+            "OPENROUTER_API_KEY",
+        ),
+        "openai" | "openai_compat" | "live" => (
+            WireProtocol::OpenAiChat,
+            "https://api.openai.com/v1",
+            "gpt-5.2-codex",
+            "OPENAI_API_KEY",
+        ),
+        other => {
+            bail!(
+                "unsupported live provider '{other}'; expected scripted, live, openai, anthropic, gemini, deepseek, or openrouter"
+            );
+        }
+    };
+
+    let endpoint = ModelEndpoint {
+        provider: provider_key,
+        model: config
+            .model
+            .clone()
+            .unwrap_or_else(|| default_model.to_string()),
+        base_url: config
+            .endpoint
+            .clone()
+            .unwrap_or_else(|| default_base.to_string()),
+        api_key_env: default_env.to_string(),
+        wire,
+    };
+
+    let explicit_key = config.api_key.as_deref().filter(|k| !k.trim().is_empty());
+    let client_cfg = if let Some(key) = explicit_key {
+        ClientConfig::with_api_key(&endpoint, key)
+    } else if let Ok(omp_key) = std::env::var("OMP_API_KEY")
+        && !omp_key.trim().is_empty()
+    {
+        ClientConfig::with_api_key(&endpoint, omp_key)
+    } else {
+        ClientConfig::from_endpoint(&endpoint).map_err(|e| anyhow::anyhow!("{e}"))?
+    };
+
+    Ok(client_cfg.with_timeouts(Duration::from_secs(10), Duration::from_mins(2)))
+}
+
+async fn run_task_live(task: &EvalTask, client_cfg: &ClientConfig) -> TaskResult {
+    let task_start = Instant::now();
+    let Ok(temp_dir) = TempDir::new() else {
+        return failed_task_result(task, "failed creating tempdir".to_string());
+    };
+    let root = temp_dir.path();
+    if let Err(err) = seed_workspace(root, &task.initial_files) {
+        return failed_task_result(task, err.to_string());
+    }
+
+    let state = match ToolRuntimeState::new(root, false) {
+        Ok(s) => Arc::new(s.with_ephemeral(true)),
+        Err(err) => return failed_task_result(task, err.to_string()),
+    };
+    let registry = Arc::new(CoreToolRegistry::new(state));
+    let mut agent_cfg = AgentConfig::from_env(root)
+        .with_session_db(None)
+        .with_model_override(Some(client_cfg.endpoint.model.clone()));
+    agent_cfg.models.coder = client_cfg.endpoint.clone();
+    agent_cfg.models.explorer = client_cfg.endpoint.clone();
+    agent_cfg.models.advisor = client_cfg.endpoint.clone();
+
+    let router = match AgentRuntime::router_from_single_client(client_cfg.clone()) {
+        Ok(r) => r,
+        Err(err) => return failed_task_result(task, err.to_string()),
+    };
+    let mut runtime = match AgentRuntime::new(agent_cfg, registry, router) {
+        Ok(rt) => rt,
+        Err(err) => return failed_task_result(task, err.to_string()),
+    };
+
+    let baseline_hash = runtime.prefix_blake3().to_string();
+    let sink = LiveEvalSink::new(task_start);
+    let report = match runtime.run_prompt(&task.prompt, &sink).await {
+        Ok(r) => r,
+        Err(err) => return failed_task_result(task, err.to_string()),
+    };
+
+    let verify_start = Instant::now();
+    let (passed, error) = match verify_workspace(root, &task.checks) {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+    let total_wall_ms = task_start.elapsed().as_secs_f64() * 1000.0;
+    let tool_exec_ms = *sink.tool_exec_ms.lock();
+    let ttft_ms = sink.first_event_ms.lock().unwrap_or(0.0);
+    let tokens = TokenBreakdown {
+        input_tokens: report.total_input_tokens,
+        cached_input_tokens: report.total_cached_tokens,
+        output_tokens: report.total_output_tokens,
+    };
+
+    TaskResult {
+        task_id: task.id.clone(),
+        category: task.category,
+        passed,
+        turns: report.turns_executed,
+        timings: TimingBreakdown {
+            ttft_ms,
+            llm_gen_ms: (total_wall_ms - tool_exec_ms - verify_ms).max(0.0),
+            tool_exec_ms,
+            verify_ms,
+            local_overhead_ms: tool_exec_ms + verify_ms,
+            total_wall_ms,
+        },
+        tokens,
+        kv_cache_hit_rate_pct: report.kv_cache_hit_pct,
+        stream_ahead_overlap_ms: report.stream_ahead_overlap_ms,
+        prefix_hash_stable: report.prefix_blake3 == baseline_hash,
+        error,
+    }
+}
+
 pub async fn run_suite(
     suite_name: &str,
     tasks: &[EvalTask],
     config: &RunnerConfig,
 ) -> Result<EvalScorecard> {
-    if config.provider != "scripted" {
-        bail!(
-            "live provider '{}' requires omp-core/omp-llm wiring or explicit API endpoint integration; use --provider scripted for Stage 1 offline harness evaluation",
-            config.provider
-        );
+    if config.provider == "scripted" {
+        let mut results = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            results.push(run_task_scripted(task).await);
+        }
+        return Ok(compute_scorecard(
+            suite_name,
+            EvalMode::ScriptedLocalHarness,
+            Utc::now().to_rfc3339(),
+            results,
+        ));
     }
 
+    let client_cfg = build_live_client_config(config)?;
     let mut results = Vec::with_capacity(tasks.len());
     for task in tasks {
-        results.push(run_task_scripted(task).await);
+        results.push(run_task_live(task, &client_cfg).await);
     }
     Ok(compute_scorecard(
         suite_name,
-        EvalMode::ScriptedLocalHarness,
+        EvalMode::LiveLlm,
         Utc::now().to_rfc3339(),
         results,
     ))
@@ -408,6 +604,9 @@ pub async fn run_suite(
 mod tests {
     use super::*;
     use crate::suite::build_suite;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn full_36_suite_executes_and_passes_locally() {
@@ -442,5 +641,139 @@ mod tests {
         let res = run_task_scripted(&broken).await;
         assert!(!res.passed);
         assert!(res.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_provider_executes_agent_runtime_over_http_sse_and_passes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let turn = Arc::new(AtomicUsize::new(0));
+        let turn_srv = Arc::clone(&turn);
+
+        let srv = tokio::spawn(async move {
+            let line_hash = line_hash3("    a - b");
+            let anchor = format!("2:{line_hash}");
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+                let _ = sock.read(&mut buf).await;
+                let idx = turn_srv.fetch_add(1, Ordering::SeqCst);
+                let body = match idx {
+                    0 => {
+                        let args = serde_json::to_string(&serde_json::json!({ "path": "lib.rs" }))
+                            .expect("json");
+                        format_openai_tool_sse("call_1", "read", &args, 120, 0, 18)
+                    }
+                    1 => {
+                        let args = serde_json::to_string(&serde_json::json!({
+                            "path": "lib.rs",
+                            "edits": [{ "start_anchor": anchor, "replacement": "    a + b" }]
+                        }))
+                        .expect("json");
+                        format_openai_tool_sse("call_2", "hash_edit", &args, 240, 210, 24)
+                    }
+                    _ => format_openai_text_sse("Fixed addition bug in lib.rs.", 280, 250, 10),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let task = EvalTask {
+            id: "live_sse_smoke".to_string(),
+            category: crate::metrics::TaskCategory::SingleFileBugFix,
+            language: "rust".to_string(),
+            is_core_30: true,
+            prompt: "Fix add() in lib.rs so it returns a + b.".to_string(),
+            initial_files: vec![FixtureFile {
+                path: "lib.rs".to_string(),
+                content: "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n".to_string(),
+            }],
+            scripted_turns: Vec::new(),
+            checks: vec![
+                VerificationCheck::FileContains {
+                    path: "lib.rs".to_string(),
+                    needle: "a + b".to_string(),
+                },
+                VerificationCheck::FileNotContains {
+                    path: "lib.rs".to_string(),
+                    needle: "a - b".to_string(),
+                },
+            ],
+        };
+
+        let cfg = RunnerConfig {
+            provider: "openai".to_string(),
+            model: Some("gpt-test".to_string()),
+            endpoint: Some(format!("http://{addr}/v1")),
+            api_key: Some("test-key".to_string()),
+        };
+        let card = run_suite("live-smoke", &[task], &cfg)
+            .await
+            .expect("live suite runs");
+        srv.await.expect("server");
+
+        assert_eq!(card.mode, EvalMode::LiveLlm);
+        assert_eq!(card.passed_count, 1);
+        assert!(card.prefix_invariants_preserved);
+        assert!(card.mean_total_tokens > 0.0);
+        assert!(card.mean_kv_cache_hit_rate_pct > 50.0);
+    }
+
+    fn format_openai_tool_sse(
+        call_id: &str,
+        name: &str,
+        args_json: &str,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+        completion_tokens: u64,
+    ) -> String {
+        let c1 = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "function": { "name": name, "arguments": args_json }
+                    }]
+                },
+                "finish_reason": serde_json::Value::Null
+            }]
+        });
+        let c2 = serde_json::json!({
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens }
+            }
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    }
+
+    fn format_openai_text_sse(
+        text: &str,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+        completion_tokens: u64,
+    ) -> String {
+        let c1 = serde_json::json!({
+            "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": serde_json::Value::Null }]
+        });
+        let c2 = serde_json::json!({
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens }
+            }
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
     }
 }

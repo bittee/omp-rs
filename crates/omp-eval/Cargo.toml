@@ -12,6 +12,10 @@ anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
+omp-cli = { path = "../omp-cli" }
+omp-core = { path = "../omp-core" }
+omp-llm = { path = "../omp-llm" }
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

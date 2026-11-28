@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         provider: cli.provider,
         model: cli.model,
         endpoint: cli.endpoint,
+        api_key: None,
     };
     let scorecard = run_suite(&cli.suite, &tasks, &config).await?;
 
