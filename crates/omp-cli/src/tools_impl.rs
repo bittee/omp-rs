@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use omp_core::config::{BoatConfig, ModelRole};
 use omp_core::error::{OmpError, Result};
+use omp_core::permissions::PermissionsPolicy;
 use omp_core::skills::SkillRegistry;
 use omp_core::tool::{
     ApprovalClass, CoreTool, CoreToolId, ToolContext, ToolOutput, ToolsetSpec,
@@ -78,6 +79,7 @@ pub struct ToolRuntimeState {
     pub plugins: Arc<PluginManager>,
     pub skills: Arc<SkillRegistry>,
     pub activated_skills: Arc<RwLock<BTreeMap<String, String>>>,
+    pub permissions: Arc<RwLock<PermissionsPolicy>>,
     pub pending_lsp_deltas: Mutex<Vec<String>>,
     pub daemon: Option<Arc<OmpdClient>>,
     memory: Mutex<Option<Arc<MemoryStore>>>,
@@ -125,6 +127,7 @@ impl ToolRuntimeState {
             plugins,
             skills,
             activated_skills: Arc::new(RwLock::new(BTreeMap::new())),
+            permissions: Arc::new(RwLock::new(PermissionsPolicy::default())),
             pending_lsp_deltas: Mutex::new(Vec::new()),
             daemon: None,
             memory: Mutex::new(None),
@@ -135,6 +138,12 @@ impl ToolRuntimeState {
     #[must_use]
     pub const fn with_ephemeral(mut self, ephemeral: bool) -> Self {
         self.ephemeral = ephemeral;
+        self
+    }
+
+    #[must_use]
+    pub fn with_permissions_policy(self, policy: PermissionsPolicy) -> Self {
+        *self.permissions.write() = policy;
         self
     }
 
@@ -448,6 +457,20 @@ impl CoreTool for HashEditTool {
                     tool: "hash_edit".to_string(),
                     message: "missing required string 'path'".to_string(),
                 })?;
+        let decision = self
+            .state
+            .permissions
+            .read()
+            .evaluate_core_tool(CoreToolId::HashEdit, None);
+        if !decision.is_allowed() {
+            return Ok(ToolOutput {
+                call_id,
+                tool_name: "hash_edit".to_string(),
+                content: format!("permission_policy blocked: {decision}"),
+                is_error: true,
+                mutated_files: Vec::new(),
+            });
+        }
         let (full_path, rel) = self.state.resolve_workspace_path(path_str)?;
         if rel.as_os_str().is_empty() {
             return Err(OmpError::InvalidArgs {
@@ -1002,6 +1025,16 @@ impl CoreTool for ExecTool {
                     tool: "exec".to_string(),
                     message: "missing required string 'command'".to_string(),
                 })?;
+        let (_level, decision) = self.state.permissions.read().evaluate_shell(command);
+        if !decision.is_allowed() {
+            return Ok(ToolOutput {
+                call_id,
+                tool_name: "exec".to_string(),
+                content: format!("permission_policy blocked: {decision}"),
+                is_error: true,
+                mutated_files: Vec::new(),
+            });
+        }
 
         let (cwd_full, cwd_rel) = if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
             self.state.resolve_workspace_path(cwd)?
@@ -1172,6 +1205,16 @@ impl LoadToolsetTool {
                     .await?;
                 Ok(Some((res, false)))
             }
+            "web_search" => {
+                let res =
+                    toolsets::dispatch_web_search_op(&self.state.masker, op_name, op_args).await?;
+                Ok(Some((res, false)))
+            }
+            "github" => {
+                let res =
+                    toolsets::dispatch_github_op(&self.state.masker, op_name, op_args).await?;
+                Ok(Some((res, false)))
+            }
             _ => self.dispatch_state_toolset_op(ctx, toolset, op_name, op_args),
         }
     }
@@ -1245,6 +1288,21 @@ impl CoreTool for LoadToolsetTool {
         let op = args.get("op").and_then(Value::as_str);
         let op_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
 
+        let perm = self
+            .state
+            .permissions
+            .read()
+            .evaluate_core_tool(CoreToolId::LoadToolset, Some((toolset, op)));
+        if !perm.is_allowed() {
+            return Ok(ToolOutput {
+                call_id,
+                tool_name: "load_toolset".to_string(),
+                content: format!("permission_policy blocked: {perm}"),
+                is_error: true,
+                mutated_files: Vec::new(),
+            });
+        }
+
         if let Some(op_name) = op
             && op_name != "mount"
             && let Some((res, is_error)) = self
@@ -1281,6 +1339,8 @@ impl CoreTool for LoadToolsetTool {
                         | "docs"
                         | "plugin"
                         | "skills"
+                        | "web_search"
+                        | "github"
                 )
             {
                 "mounted_in_tail_delta"
@@ -2250,5 +2310,46 @@ mod tests {
             .await
             .expect("plugin unload");
         assert!(unloaded.content.contains("adder"));
+    }
+
+    #[tokio::test]
+    async fn exec_tool_ast_permission_policy_blocks_destructive_in_non_interactive_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true)
+                .with_permissions_policy(PermissionsPolicy::non_interactive()),
+        );
+        let registry = CoreToolRegistry::new(state);
+        let ctx = test_ctx(temp.path());
+
+        let blocked = registry
+            .execute_with_mask(
+                "exec",
+                &ctx,
+                "c_perm_blk".to_string(),
+                json!({ "command": "rm -rf /tmp/nonexistent-omp-check" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("exec returns ToolOutput");
+        assert!(blocked.is_error);
+        assert!(blocked.content.contains("permission_policy blocked"));
+
+        let ok = registry
+            .execute_with_mask(
+                "exec",
+                &ctx,
+                "c_perm_ok".to_string(),
+                json!({ "command": "echo safe_inert_check" }),
+                ModelRole::Coder,
+                CapabilityMask::ALL,
+            )
+            .await
+            .expect("inert echo");
+        assert!(!ok.is_error);
+        assert!(ok.content.contains("safe_inert_check"));
     }
 }

@@ -91,6 +91,14 @@ pub enum DaemonEndpoint {
     Tcp(SocketAddr),
 }
 
+/// Discovery metadata persisted atomically in `.omp/ompd.json` (`0o600` on Unix).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonDiscoveryInfo {
+    pub endpoint: DaemonEndpoint,
+    #[serde(default)]
+    pub session_token: Option<String>,
+}
+
 /// Runtime configuration for launching `OmpDaemon`.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -408,6 +416,7 @@ fn byte_offset_to_line(text: &str, offset: usize) -> usize {
 pub struct DaemonState {
     workspace_root: PathBuf,
     started_at: Instant,
+    session_token: String,
     ledger: DocumentLedger,
     mcp_registry: McpRegistry,
     memory: MemoryStore,
@@ -487,9 +496,10 @@ impl DaemonState {
         &self.lsp
     }
 
-    /// Handle a single `DaemonRequest` and produce a `DaemonResponse`.
+    /// Handle to a running `OmpDaemon` request (`Authenticate` is handled in the connection handshake).
     pub async fn handle_request(&self, request: DaemonRequest) -> DaemonResponse {
         match request {
+            DaemonRequest::Authenticate { .. } => DaemonResponse::Authenticated,
             DaemonRequest::Ping => DaemonResponse::Pong {
                 uptime_ms: u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
                 pid: std::process::id(),
@@ -866,6 +876,7 @@ impl OmpDaemon {
         let state = Arc::new(DaemonState {
             workspace_root,
             started_at: Instant::now(),
+            session_token: uuid::Uuid::new_v4().simple().to_string(),
             ledger: DocumentLedger::new(),
             mcp_registry: McpRegistry::new(),
             memory,
@@ -921,6 +932,7 @@ impl OmpDaemon {
             let _ = std::fs::remove_file(socket_path);
         }
         let listener = UnixListener::bind(socket_path)?;
+        set_owner_only_permissions(socket_path)?;
         let endpoint = DaemonEndpoint::Unix(socket_path.to_path_buf());
         let watcher = start_optional_watcher(self.enable_watcher, &self.state)?;
         let accept_task =
@@ -953,6 +965,7 @@ impl OmpDaemon {
             }
             match UnixListener::bind(sock_path) {
                 Ok(listener) => {
+                    set_owner_only_permissions(sock_path)?;
                     let watcher = start_optional_watcher(self.enable_watcher, &self.state)?;
                     let accept_task =
                         spawn_uds_accept_loop(listener, Arc::clone(&self.state), self.shutdown_rx);
@@ -1001,9 +1014,14 @@ impl RunningDaemon {
         &self.state
     }
 
-    /// Connect a fresh `OmpdClient` to this daemon's active endpoint.
+    /// Random per-daemon IPC session token required on connection handshake.
+    pub fn session_token(&self) -> &str {
+        &self.state.session_token
+    }
+
+    /// Connect and authenticate a fresh `OmpdClient` to this daemon's active endpoint.
     pub async fn connect_client(&self) -> Result<OmpdClient, DaemonError> {
-        OmpdClient::connect(&self.endpoint).await
+        OmpdClient::connect_with_token(&self.endpoint, self.session_token()).await
     }
 
     /// Gracefully shut down the IPC listener, active MCP/LSP pools, FS watcher, and UDS file.
@@ -1063,6 +1081,32 @@ impl std::fmt::Debug for OmpdClient {
 }
 
 impl OmpdClient {
+    /// Connect to a `DaemonEndpoint` (UDS on Unix or TCP everywhere) and authenticate if token is provided.
+    pub async fn connect_with_token(
+        endpoint: &DaemonEndpoint,
+        token: &str,
+    ) -> Result<Self, DaemonError> {
+        let client = Self::connect(endpoint).await?;
+        client.authenticate(token).await?;
+        Ok(client)
+    }
+
+    /// Sends `DaemonRequest::Authenticate` over this connection.
+    pub async fn authenticate(&self, token: &str) -> Result<(), DaemonError> {
+        match self
+            .request(DaemonRequest::Authenticate {
+                token: token.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::Authenticated => Ok(()),
+            DaemonResponse::Error { code, message } => Err(DaemonError::Remote { code, message }),
+            other => Err(DaemonError::Closed(format!(
+                "unexpected authenticate response: {other:?}"
+            ))),
+        }
+    }
+
     /// Connect to a `DaemonEndpoint` (UDS on Unix or TCP everywhere).
     pub async fn connect(endpoint: &DaemonEndpoint) -> Result<Self, DaemonError> {
         match endpoint {
@@ -1487,6 +1531,7 @@ where
     tokio::spawn(async move {
         let mut buf_reader = BufReader::new(reader);
         let mut buf = Vec::with_capacity(512);
+        let mut authenticated = false;
 
         loop {
             buf.clear();
@@ -1509,7 +1554,27 @@ where
                         continue;
                     }
                     let resp = match decode_json_line::<DaemonRequest>(trimmed) {
-                        Ok(req) => state.handle_request(req).await,
+                        Ok(DaemonRequest::Authenticate { token }) => {
+                            if constant_time_eq(token.as_bytes(), state.session_token.as_bytes()) {
+                                authenticated = true;
+                                DaemonResponse::Authenticated
+                            } else {
+                                DaemonResponse::Error {
+                                    code: DaemonErrorCode::Unauthorized,
+                                    message: "invalid daemon session token".to_string(),
+                                }
+                            }
+                        }
+                        Ok(req) => {
+                            if authenticated {
+                                state.handle_request(req).await
+                            } else {
+                                DaemonResponse::Error {
+                                    code: DaemonErrorCode::Unauthorized,
+                                    message: "missing daemon authentication handshake".to_string(),
+                                }
+                            }
+                        }
                         Err(err) => DaemonResponse::Error {
                             code: DaemonErrorCode::InvalidRequest,
                             message: err.to_string(),
@@ -1728,6 +1793,28 @@ fn error_to_response(err: &DaemonError) -> DaemonResponse {
     }
 }
 
+fn set_owner_only_permissions(path: &Path) -> Result<(), DaemonError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -1939,5 +2026,39 @@ mod tests {
 
         daemon.shutdown().await;
         assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn ipc_rejects_unauthenticated_requests_and_enforces_owner_only_uds_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join(".omp/sec.sock");
+        let daemon = OmpDaemon::new(DaemonConfig::new(temp.path()).with_watcher(false))
+            .unwrap()
+            .start_auto(Some(&sock_path))
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        if let DaemonEndpoint::Unix(ref path) = *daemon.endpoint() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let raw_client = OmpdClient::connect(daemon.endpoint()).await.unwrap();
+        let unauth = raw_client.ping().await.expect_err("must reject unauth");
+        assert!(matches!(
+            unauth,
+            DaemonError::Remote {
+                code: DaemonErrorCode::Unauthorized,
+                ..
+            }
+        ));
+
+        let authed = daemon.connect_client().await.unwrap();
+        let (_, pid) = authed.ping().await.unwrap();
+        assert_eq!(pid, std::process::id());
+
+        daemon.shutdown().await;
     }
 }

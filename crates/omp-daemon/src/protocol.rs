@@ -13,6 +13,8 @@ pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    /// Authenticate an IPC client session with the daemon's per-instance random session token.
+    Authenticate { token: String },
     /// Health check returning uptime and daemon PID.
     Ping,
     /// Query live daemon runtime, watcher, document, memory, LSP, and MCP status.
@@ -209,6 +211,7 @@ pub struct McpToolEntry {
 #[serde(rename_all = "snake_case")]
 pub enum DaemonErrorCode {
     InvalidRequest,
+    Unauthorized,
     UnsafePath,
     NotFound,
     Conflict,
@@ -222,6 +225,7 @@ pub enum DaemonErrorCode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    Authenticated,
     Pong {
         uptime_ms: u64,
         pid: u32,
@@ -319,6 +323,9 @@ mod tests {
     #[test]
     fn roundtrips_all_daemon_request_variants() {
         let requests = vec![
+            DaemonRequest::Authenticate {
+                token: "tok-secret".to_string(),
+            },
             DaemonRequest::Ping,
             DaemonRequest::Status,
             DaemonRequest::Shutdown,

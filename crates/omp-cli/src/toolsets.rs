@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use omp_core::error::{OmpError, Result};
 use omp_core::skills::{SkillRegistry, load_project_context_hierarchy};
+use omp_core::vfs::SecretMasker;
 use omp_core::workflow::CapabilityMask;
 use omp_daemon::{McpRegistry, McpServerConfig};
 use omp_lsp::{DapLaunchConfig, DapSessionManager, Position, SourceBreakpoint, WriteGatedLsp};
 use omp_memory::{MemoryStore, MemoryTier, NewMemory, RecallQuery};
 use omp_plugin::{PluginError, PluginManager, PluginManifest};
 use omp_toolsets::{
-    BrowserSessionManager, DocsToolset, SshControlPool, SshSyncDirection, SshTarget, ToolsetError,
+    BrowserSessionManager, DocsToolset, GitHubToolset, SshControlPool, SshSyncDirection, SshTarget,
+    ToolsetError, WebSearchToolset,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -948,4 +950,159 @@ pub fn dispatch_skills_op(
             message: format!("unknown skills operation '{other}'"),
         }),
     }
+}
+
+/// Dispatches `load_toolset("web_search", op, args)` with SSRF filtering and `SecretMasker`.
+pub async fn dispatch_web_search_op(
+    masker: &parking_lot::RwLock<SecretMasker>,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let allow_private = args
+        .get("allow_private")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let snapshot_masker = masker.read().clone();
+    match op {
+        "search" => {
+            let query = required_str(args, &["query", "q"], "web_search")?;
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(5);
+            let endpoint = opt_str(args, &["endpoint", "base_url"]);
+            let res = WebSearchToolset::search(
+                query,
+                max_results,
+                endpoint,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+            .map_err(|e| map_toolset_err("web_search", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "fetch" => {
+            let url = required_str(args, &["url"], "web_search")?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(128 * 1024);
+            let res = WebSearchToolset::fetch(url, max_bytes, allow_private, &snapshot_masker)
+                .await
+                .map_err(|e| map_toolset_err("web_search", &e))?;
+            Ok(serde_json::to_value(res)?)
+        }
+        other => Err(OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!("unknown web_search operation '{other}'"),
+        }),
+    }
+}
+
+/// Dispatches `load_toolset("github", op, args)` with SSRF filtering and `SecretMasker`.
+pub async fn dispatch_github_op(
+    masker: &parking_lot::RwLock<SecretMasker>,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let owner = required_str(args, &["owner"], "github")?;
+    let repo = required_str(args, &["repo"], "github")?;
+    let api_base = opt_str(args, &["api_base", "base_url"]);
+    let allow_private = args
+        .get("allow_private")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let snapshot_masker = masker.read().clone();
+
+    let res = match op {
+        "get_issue" => {
+            let number = required_u64(args, "number", "github get_issue")?;
+            GitHubToolset::get_issue(
+                owner,
+                repo,
+                number,
+                api_base,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+        }
+        "list_issues" => {
+            let state = opt_str(args, &["state"]).unwrap_or("open");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(15);
+            GitHubToolset::list_issues(
+                owner,
+                repo,
+                state,
+                limit,
+                api_base,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+        }
+        "get_pr" => {
+            let number = required_u64(args, "number", "github get_pr")?;
+            GitHubToolset::get_pr(
+                owner,
+                repo,
+                number,
+                api_base,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+        }
+        "get_pr_diff" => {
+            let number = required_u64(args, "number", "github get_pr_diff")?;
+            GitHubToolset::get_pr_diff(
+                owner,
+                repo,
+                number,
+                api_base,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+        }
+        "comment" => {
+            let number = required_u64(args, "number", "github comment")?;
+            let body = required_str(args, &["body"], "github")?;
+            GitHubToolset::comment(
+                owner,
+                repo,
+                number,
+                body,
+                api_base,
+                allow_private,
+                &snapshot_masker,
+            )
+            .await
+        }
+        other => {
+            return Err(OmpError::InvalidArgs {
+                tool: "load_toolset".to_string(),
+                message: format!("unknown github operation '{other}'"),
+            });
+        }
+    }
+    .map_err(|e| map_toolset_err("github", &e))?;
+
+    Ok(serde_json::to_value(res)?)
+}
+
+fn required_u64(args: &Value, key: &str, provider: &str) -> Result<u64> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| OmpError::InvalidArgs {
+            tool: "load_toolset".to_string(),
+            message: format!("{provider} requires integer '{key}'"),
+        })
 }

@@ -786,7 +786,7 @@ fn decode_pdf_bytes(raw: &[u8]) -> String {
     }
 }
 
-fn parse_http_url(raw: &str) -> ToolsetResult<Url> {
+pub(crate) fn parse_http_url(raw: &str) -> ToolsetResult<Url> {
     let parsed = Url::parse(raw.trim())
         .map_err(|e| ToolsetError::InvalidArg(format!("invalid URL '{raw}': {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -803,7 +803,7 @@ fn parse_http_url(raw: &str) -> ToolsetResult<Url> {
     Ok(parsed)
 }
 
-async fn validate_url_ssrf(url: &Url, allow_private: bool) -> ToolsetResult<()> {
+pub(crate) async fn validate_url_ssrf(url: &Url, allow_private: bool) -> ToolsetResult<()> {
     if allow_private {
         return Ok(());
     }

@@ -431,6 +431,8 @@ impl LlmHttpClient {
     pub fn from_config(config: &ClientConfig) -> Result<Self> {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
+            .gzip(true)
+            .brotli(true)
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .pool_max_idle_per_host(config.pool_max_idle_per_host)

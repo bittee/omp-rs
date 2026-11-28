@@ -5,8 +5,8 @@ pub mod mcp;
 pub mod protocol;
 
 pub use daemon::{
-    DaemonConfig, DaemonEndpoint, DaemonError, DaemonState, DocumentLedger, OmpDaemon, OmpdClient,
-    RunningDaemon,
+    DaemonConfig, DaemonDiscoveryInfo, DaemonEndpoint, DaemonError, DaemonState, DocumentLedger,
+    OmpDaemon, OmpdClient, RunningDaemon,
 };
 pub use mcp::{
     DEFAULT_MCP_TIMEOUT, MAX_MCP_LINE_BYTES, MCP_PROTOCOL_VERSION, McpCallResult, McpError,

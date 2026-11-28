@@ -11,9 +11,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crossbeam_channel::unbounded;
 use omp_core::config::{BoatConfig, TieredModelConfig};
 use omp_core::error::{OmpError, Result};
+use omp_core::permissions::PermissionsPolicy;
 use omp_core::protocol::{AgentEvent, UiCommand};
 use omp_core::tool::{CoreToolId, lazy_toolset_catalog};
-use omp_daemon::{DaemonConfig, DaemonEndpoint, DaemonResponse, OmpDaemon, OmpdClient};
+use omp_daemon::{
+    DaemonConfig, DaemonDiscoveryInfo, DaemonEndpoint, DaemonResponse, OmpDaemon, OmpdClient,
+};
 use omp_search::{RepoMapConfig, build_repo_map};
 use omp_tui::{RuntimeConfig as TuiRuntimeConfig, run_terminal_tui};
 use serde::{Deserialize, Serialize};
@@ -72,6 +75,10 @@ pub struct Cli {
     /// Stage mutations inside the copy-on-write speculative VFS without flushing to disk.
     #[arg(long)]
     pub speculative: bool,
+
+    /// Fail closed on interactive approvals and destructive shell operations (headless/CI mode).
+    #[arg(long = "non-interactive", alias = "yes")]
+    pub non_interactive: bool,
 
     /// Attach to a running `ompd` daemon (`--daemon` auto-discovers `.omp/ompd.json` or pass an endpoint).
     #[arg(long, value_name = "ENDPOINT", num_args = 0..=1, default_missing_value = "auto")]
@@ -734,32 +741,66 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-/// Resolves the `ompd` IPC endpoint from an explicit string, `.omp/ompd.json`, or default socket.
-pub fn resolve_daemon_endpoint(
+/// Resolves the `ompd` IPC endpoint and optional session token from `.omp/ompd.json` or an explicit string.
+pub fn resolve_daemon_discovery(
     workspace_root: &Path,
     explicit: Option<&str>,
-) -> Result<DaemonEndpoint> {
+) -> Result<DaemonDiscoveryInfo> {
     if let Some(raw) = explicit.filter(|s| *s != "auto" && !s.trim().is_empty()) {
-        if let Ok(addr) = raw.parse::<SocketAddr>() {
-            return Ok(DaemonEndpoint::Tcp(addr));
-        }
-        return Ok(DaemonEndpoint::Unix(PathBuf::from(raw)));
+        let endpoint = if let Ok(addr) = raw.parse::<SocketAddr>() {
+            DaemonEndpoint::Tcp(addr)
+        } else {
+            DaemonEndpoint::Unix(PathBuf::from(raw))
+        };
+        let env_token = std::env::var("OMP_DAEMON_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        return Ok(DaemonDiscoveryInfo {
+            endpoint,
+            session_token: env_token,
+        });
     }
     let discovery = daemon_discovery_path(workspace_root);
     if discovery.is_file() {
         let raw = fs::read_to_string(&discovery)?;
+        if let Ok(info) = serde_json::from_str::<DaemonDiscoveryInfo>(&raw) {
+            return Ok(info);
+        }
         let endpoint: DaemonEndpoint = serde_json::from_str(&raw)?;
-        return Ok(endpoint);
+        return Ok(DaemonDiscoveryInfo {
+            endpoint,
+            session_token: None,
+        });
     }
     if cfg!(unix) {
-        Ok(DaemonEndpoint::Unix(
-            workspace_root.join(".omp").join("ompd.sock"),
-        ))
+        Ok(DaemonDiscoveryInfo {
+            endpoint: DaemonEndpoint::Unix(workspace_root.join(".omp").join("ompd.sock")),
+            session_token: None,
+        })
     } else {
         Err(OmpError::Session(format!(
             "no active daemon endpoint found at {}; run `omp daemon start` or pass --daemon <host:port>",
             discovery.display()
         )))
+    }
+}
+
+/// Resolves the `ompd` IPC endpoint from an explicit string, `.omp/ompd.json`, or default socket.
+pub fn resolve_daemon_endpoint(
+    workspace_root: &Path,
+    explicit: Option<&str>,
+) -> Result<DaemonEndpoint> {
+    resolve_daemon_discovery(workspace_root, explicit).map(|d| d.endpoint)
+}
+
+async fn connect_daemon_discovery(discovery: &DaemonDiscoveryInfo) -> Result<OmpdClient> {
+    match discovery.session_token.as_deref() {
+        Some(token) => OmpdClient::connect_with_token(&discovery.endpoint, token)
+            .await
+            .map_err(|e| OmpError::Session(e.to_string())),
+        None => OmpdClient::connect(&discovery.endpoint)
+            .await
+            .map_err(|e| OmpError::Session(e.to_string())),
     }
 }
 
@@ -787,10 +828,8 @@ async fn execute_daemon_command_async(
             json,
         } => run_daemon_start(workspace_root, socket.as_deref(), *port, *no_watcher, *json).await,
         DaemonActionKind::Status { endpoint, json } => {
-            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
-            let client = OmpdClient::connect(&ep)
-                .await
-                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let disc = resolve_daemon_discovery(workspace_root, endpoint.as_deref())?;
+            let client = connect_daemon_discovery(&disc).await?;
             let status = client
                 .status()
                 .await
@@ -811,10 +850,8 @@ async fn execute_daemon_command_async(
             Ok(())
         }
         DaemonActionKind::Ping { endpoint, json } => {
-            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
-            let client = OmpdClient::connect(&ep)
-                .await
-                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let disc = resolve_daemon_discovery(workspace_root, endpoint.as_deref())?;
+            let client = connect_daemon_discovery(&disc).await?;
             let (uptime_ms, pid) = client
                 .ping()
                 .await
@@ -832,10 +869,8 @@ async fn execute_daemon_command_async(
             Ok(())
         }
         DaemonActionKind::Stop { endpoint, json } => {
-            let ep = resolve_daemon_endpoint(workspace_root, endpoint.as_deref())?;
-            let client = OmpdClient::connect(&ep)
-                .await
-                .map_err(|e| OmpError::Session(e.to_string()))?;
+            let disc = resolve_daemon_discovery(workspace_root, endpoint.as_deref())?;
+            let client = connect_daemon_discovery(&disc).await?;
             client
                 .shutdown()
                 .await
@@ -881,10 +916,16 @@ async fn run_daemon_start(
     if let Some(parent) = discovery.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(
-        &discovery,
-        serde_json::to_string_pretty(running.endpoint())?,
-    )?;
+    let disc_info = DaemonDiscoveryInfo {
+        endpoint: running.endpoint().clone(),
+        session_token: Some(running.session_token().to_string()),
+    };
+    fs::write(&discovery, serde_json::to_string_pretty(&disc_info)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&discovery, fs::Permissions::from_mode(0o600))?;
+    }
 
     if json {
         println!(
@@ -1003,8 +1044,8 @@ async fn attach_daemon_if_requested(
     let Some(arg) = daemon_arg else {
         return Ok((None, None));
     };
-    let endpoint = resolve_daemon_endpoint(workspace_root, Some(arg))?;
-    let client = OmpdClient::connect(&endpoint)
+    let disc = resolve_daemon_discovery(workspace_root, Some(arg))?;
+    let client = connect_daemon_discovery(&disc)
         .await
         .map_err(|e| OmpError::Session(format!("failed attaching to ompd daemon: {e}")))?;
     let initial_map = match client.repo_map_query(1500, Vec::new()).await {
@@ -1041,6 +1082,9 @@ pub fn execute_run_mode(
 
     let mut state_builder =
         ToolRuntimeState::new(workspace_root, cli.speculative)?.with_ephemeral(cli.ephemeral);
+    if cli.non_interactive {
+        state_builder = state_builder.with_permissions_policy(PermissionsPolicy::non_interactive());
+    }
 
     match mode {
         CliMode::Tui => {
@@ -1423,9 +1467,13 @@ mod tests {
 
         let discovery = daemon_discovery_path(temp.path());
         fs::create_dir_all(discovery.parent().expect("parent")).expect("mkdir");
+        let disc_info = DaemonDiscoveryInfo {
+            endpoint: running.endpoint().clone(),
+            session_token: Some(running.session_token().to_string()),
+        };
         fs::write(
             &discovery,
-            serde_json::to_string_pretty(running.endpoint()).expect("json"),
+            serde_json::to_string_pretty(&disc_info).expect("json"),
         )
         .expect("write discovery");
 
