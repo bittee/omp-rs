@@ -1,0 +1,104 @@
+name: OMP-RS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint-and-eval:
+    name: Format, Clippy, Tests & Eval Gate (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict workspace Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace test suite (13 crates)
+        run: cargo test --workspace
+
+      - name: Build optimized release binaries
+        run: cargo build --release -p omp-cli -p omp-eval
+
+      - name: Smoke test binary startup
+        run: ./target/release/omp --version
+
+      - name: Run omp-eval full-36 gate
+        run: ./target/release/omp-eval --suite full-36 --compare-baseline pi-132s --json-out eval-scorecard.json
+
+      - name: Upload eval scorecard
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-scorecard
+          path: eval-scorecard.json
+
+  build-matrix:
+    name: Cross-Platform Test & Release Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run workspace tests on ${{ matrix.os }}
+        run: cargo test --workspace
+
+      - name: Build release binaries for ${{ matrix.target }}
+        run: cargo build --release -p omp-cli -p omp-eval
+
+      - name: Stage release binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/omp${{ matrix.ext }}" "dist/"
+          cp "target/release/omp-eval${{ matrix.ext }}" "dist/"
+          ls -lh dist/
+
+      - name: Upload cross-platform build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omp-rs-${{ matrix.target }}
+          path: dist/
