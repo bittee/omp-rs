@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,10 +30,9 @@ use omp_search::{
     fold_path_to_signatures, glob_files, grep_search, search_ast_symbols,
 };
 use omp_toolsets::{BrowserSessionManager, SshControlPool, SshPoolConfig};
-use omp_worktree::WorktreeManager;
+use omp_worktree::{CommandSandboxPolicy, WorktreeManager};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::boat_client::BoatClient;
@@ -79,7 +77,7 @@ pub struct ToolRuntimeState {
     pub plugins: Arc<PluginManager>,
     pub daemon: Option<Arc<OmpdClient>>,
     memory: Mutex<Option<Arc<MemoryStore>>>,
-    pub subagent_delegate: Option<Arc<dyn SubagentLlmDelegate>>,
+    subagent_delegate: RwLock<Option<Arc<dyn SubagentLlmDelegate>>>,
 }
 
 impl ToolRuntimeState {
@@ -122,7 +120,7 @@ impl ToolRuntimeState {
             plugins,
             daemon: None,
             memory: Mutex::new(None),
-            subagent_delegate: None,
+            subagent_delegate: RwLock::new(None),
         })
     }
 
@@ -175,9 +173,17 @@ impl ToolRuntimeState {
     }
 
     #[must_use]
-    pub fn with_subagent_delegate(mut self, delegate: Arc<dyn SubagentLlmDelegate>) -> Self {
-        self.subagent_delegate = Some(delegate);
+    pub fn with_subagent_delegate(self, delegate: Arc<dyn SubagentLlmDelegate>) -> Self {
+        *self.subagent_delegate.write() = Some(delegate);
         self
+    }
+
+    pub fn set_subagent_delegate(&self, delegate: Arc<dyn SubagentLlmDelegate>) {
+        *self.subagent_delegate.write() = Some(delegate);
+    }
+
+    pub fn get_subagent_delegate(&self) -> Option<Arc<dyn SubagentLlmDelegate>> {
+        self.subagent_delegate.read().clone()
     }
 
     pub fn mask_text(&self, text: &str) -> String {
@@ -969,6 +975,9 @@ impl CoreTool for ExecTool {
             None
         };
 
+        let sandbox_root = speculative_temp
+            .as_ref()
+            .map_or(self.state.workspace_root.as_path(), tempfile::TempDir::path);
         let effective_cwd = speculative_temp.as_ref().map_or(cwd_full, |tmp| {
             if cwd_rel.as_os_str().is_empty() {
                 tmp.path().to_path_buf()
@@ -977,30 +986,29 @@ impl CoreTool for ExecTool {
             }
         });
 
-        let mut cmd = build_shell_command(command);
-        cmd.current_dir(&effective_cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let policy = CommandSandboxPolicy::for_capabilities(sandbox_root, CapabilityMask::CODER)
+            .map_err(|e| OmpError::Session(format!("sandbox init failed: {e}")))?
+            .with_timeout(Duration::from_millis(timeout_ms))
+            .with_max_output_bytes(MAX_EXEC_OUTPUT_BYTES);
 
-        let output =
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => return Err(OmpError::Io(err)),
-                Err(_) => {
-                    return Ok(ToolOutput {
-                        call_id,
-                        tool_name: "exec".to_string(),
-                        content: format!("command timed out after {timeout_ms}ms"),
-                        is_error: true,
-                        mutated_files: Vec::new(),
-                    });
-                }
-            };
+        let sandbox_out = policy
+            .execute_shell(command, Some(&effective_cwd))
+            .await
+            .map_err(|e| OmpError::Session(format!("sandbox exec failed: {e}")))?;
 
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = cap_and_mask(&self.state, &output.stdout);
-        let stderr = cap_and_mask(&self.state, &output.stderr);
+        if sandbox_out.timed_out {
+            return Ok(ToolOutput {
+                call_id,
+                tool_name: "exec".to_string(),
+                content: format!("command timed out after {timeout_ms}ms"),
+                is_error: true,
+                mutated_files: Vec::new(),
+            });
+        }
+
+        let code = sandbox_out.exit_code.unwrap_or(-1);
+        let stdout = self.state.mask_text(&sandbox_out.stdout);
+        let stderr = self.state.mask_text(&sandbox_out.stderr);
 
         let mut body = format!("exit_code: {code}");
         if !stdout.is_empty() {
@@ -1016,36 +1024,9 @@ impl CoreTool for ExecTool {
             call_id,
             tool_name: "exec".to_string(),
             content: body,
-            is_error: !output.status.success(),
+            is_error: !sandbox_out.success,
             mutated_files: Vec::new(),
         })
-    }
-}
-
-fn build_shell_command(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
-    } else {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    }
-}
-
-fn cap_and_mask(state: &ToolRuntimeState, bytes: &[u8]) -> String {
-    let sliced = if bytes.len() > MAX_EXEC_OUTPUT_BYTES {
-        &bytes[..MAX_EXEC_OUTPUT_BYTES]
-    } else {
-        bytes
-    };
-    let lossy = String::from_utf8_lossy(sliced);
-    let masked = state.mask_text(&lossy);
-    if bytes.len() > MAX_EXEC_OUTPUT_BYTES {
-        format!("{masked}\n...[truncated]")
-    } else {
-        masked
     }
 }
 
@@ -1347,7 +1328,7 @@ impl CoreTool for SubagentTool {
             )
             .await?
         } else {
-            let out = if let Some(delegate) = &self.state.subagent_delegate {
+            let out = if let Some(delegate) = self.state.get_subagent_delegate() {
                 Some(
                     delegate
                         .run_subagent(role, task, &paths.raw, child_mask, &context_summary, None)
@@ -1450,7 +1431,7 @@ async fn run_subagent_in_worktree(
         .spawn_isolated(&wt_id)
         .map_err(|e| OmpError::Session(format!("failed spawning isolated worktree: {e}")))?;
 
-    let delegate_res = if let Some(delegate) = &state.subagent_delegate {
+    let delegate_res = if let Some(delegate) = state.get_subagent_delegate() {
         delegate
             .run_subagent(
                 role,
@@ -1864,6 +1845,20 @@ mod tests {
             )
             .await;
         assert!(matches!(escape, Err(OmpError::UnsafePath(_))));
+
+        // Ensure CommandSandboxPolicy isolates child environment and scrubs secret keys.
+        let env_probe = registry
+            .execute_with_mask(
+                "exec",
+                &ctx,
+                "c_env".to_string(),
+                json!({ "command": if cfg!(windows) { "echo %OPENAI_API_KEY%" } else { "printenv OPENAI_API_KEY || echo CLEAN" } }),
+                ModelRole::Coder,
+                CapabilityMask::CODER,
+            )
+            .await
+            .expect("env probe");
+        assert!(!env_probe.content.contains("sk-"));
     }
 
     #[tokio::test]

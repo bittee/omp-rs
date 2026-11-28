@@ -655,6 +655,9 @@ impl TuiState {
             AgentEvent::TurnStarted { turn_index, model } => {
                 self.on_turn_started(*turn_index, model, now);
             }
+            AgentEvent::RoleChanged { role } => {
+                self.set_model_role(*role);
+            }
             AgentEvent::TextDelta { text } => self.on_text_delta(text, now),
             AgentEvent::ToolPreflightStarted { call_id, tool_name } => {
                 self.on_tool_preflight_started(call_id, tool_name, now);
@@ -683,6 +686,9 @@ impl TuiState {
                 self.turn_finished_at = Some(now);
                 self.finish_active_assistant_stream();
                 self.bump_generation();
+            }
+            AgentEvent::SystemNotice { message } => {
+                self.push_system_message(message.clone());
             }
             AgentEvent::Error { message } => {
                 self.telemetry.is_streaming = false;
@@ -1070,6 +1076,44 @@ impl TuiState {
                 Some(UiCommand::RewindLastTurn)
             }
             "/abort" => Some(UiCommand::AbortStream),
+            "/commit" => {
+                self.push_system_message("Requested speculative VFS commit to disk.");
+                Some(UiCommand::CommitVfs)
+            }
+            "/discard" => {
+                self.push_system_message("Requested discard of uncommitted speculative edits.");
+                Some(UiCommand::DiscardVfs)
+            }
+            "/status" => Some(UiCommand::ShowStatus),
+            "/new" | "/clear" => {
+                self.push_system_message("Starting fresh session...");
+                Some(UiCommand::NewSession)
+            }
+            "/help" => {
+                self.push_system_message(
+                    "Commands: /help, /status, /rewind, /fork [label], /new, /commit, /discard, /memory <query>, /abort, /quit",
+                );
+                None
+            }
+            cmd if cmd == "/fork" || cmd.starts_with("/fork ") => {
+                let raw_label = cmd.strip_prefix("/fork").unwrap_or("").trim();
+                let label = if raw_label.is_empty() {
+                    None
+                } else {
+                    Some(raw_label.to_string())
+                };
+                self.push_system_message("Forking session branch...");
+                Some(UiCommand::ForkSession { label })
+            }
+            cmd if cmd == "/memory" || cmd.starts_with("/memory ") => {
+                let query = cmd.strip_prefix("/memory").unwrap_or("").trim().to_string();
+                if query.is_empty() {
+                    self.push_system_message("Usage: /memory <search query>");
+                    None
+                } else {
+                    Some(UiCommand::RecallMemory { query })
+                }
+            }
             _ => {
                 self.push_user_message(trimmed.clone());
                 Some(UiCommand::SubmitPrompt { text: trimmed })
@@ -1340,5 +1384,46 @@ mod tests {
         assert_eq!(hunks[0].lines[2].old_line, Some(11));
         assert_eq!(hunks[0].lines[3].kind, DiffLineKind::Added);
         assert_eq!(hunks[0].lines[3].new_line, Some(11));
+    }
+
+    #[test]
+    fn extended_slash_commands_and_role_events_update_state() {
+        let mut state = TuiState::new();
+        for ch in "/fork experiment".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::ForkSession { label }) if label.as_deref() == Some("experiment")
+        ));
+
+        for ch in "/memory hashline".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::RecallMemory { query }) if query == "hashline"
+        ));
+
+        for ch in "/commit".chars() {
+            state.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            state.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(UiCommand::CommitVfs)
+        ));
+
+        state.apply_agent_event(&AgentEvent::RoleChanged {
+            role: ModelRole::Advisor,
+        });
+        assert_eq!(state.active_role, ModelRole::Advisor);
+
+        state.apply_agent_event(&AgentEvent::SystemNotice {
+            message: "VFS committed".to_string(),
+        });
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::System { message } if message == "VFS committed"
+        )));
     }
 }

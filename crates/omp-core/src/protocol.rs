@@ -1,11 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::ModelRole;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     TurnStarted {
         turn_index: usize,
         model: String,
+    },
+    RoleChanged {
+        role: ModelRole,
     },
     TextDelta {
         text: String,
@@ -29,6 +34,9 @@ pub enum AgentEvent {
     TurnFinished {
         stop_reason: String,
     },
+    SystemNotice {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -39,6 +47,12 @@ pub enum AgentEvent {
 pub enum UiCommand {
     SubmitPrompt { text: String },
     RewindLastTurn,
+    ForkSession { label: Option<String> },
+    NewSession,
+    CommitVfs,
+    DiscardVfs,
+    ShowStatus,
+    RecallMemory { query: String },
     AbortStream,
     Quit,
 }

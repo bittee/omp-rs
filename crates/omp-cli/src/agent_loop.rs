@@ -15,13 +15,14 @@ use omp_llm::{
     ClientConfig, PrefixLockedRequestBuilder, RoutingContext, StreamEvent, StreamOutcome,
     TailDelta, TieredRouter, TokenUsage, ToolCallRecord, TtsrWatcher, TurnPhase,
 };
+use omp_memory::RecallQuery;
 use omp_search::{RepoMapConfig, build_repo_map};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
-use crate::tools_impl::CoreToolRegistry;
+use crate::tools_impl::{CoreToolRegistry, SubagentLlmDelegate, ToolRuntimeState};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are omp-rs, a fast precision coding agent. \
 Use the 6 frozen core tools (`read`, `hash_edit`, `search`, `exec`, `load_toolset`, `subagent`). \
@@ -46,6 +47,7 @@ pub struct AgentConfig {
     pub max_tokens: u32,
     pub max_tool_iterations: usize,
     pub forced_role: Option<ModelRole>,
+    pub enable_subagent_delegate: bool,
 }
 
 impl AgentConfig {
@@ -98,6 +100,7 @@ impl AgentConfig {
             max_tokens: DEFAULT_MAX_TOKENS,
             max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
             forced_role: None,
+            enable_subagent_delegate: true,
         }
     }
 
@@ -217,8 +220,74 @@ pub struct AgentRuntime {
     checkpoints: Vec<TurnCheckpoint>,
     turn_counter: usize,
     consecutive_failures: usize,
+    last_emitted_role: Option<ModelRole>,
     abort_flag: Arc<AtomicBool>,
     abort_notify: Arc<Notify>,
+}
+
+struct NoopEventSink;
+
+impl EventSink for NoopEventSink {
+    fn emit(&self, _event: AgentEvent) {}
+}
+
+struct RuntimeSubagentDelegate {
+    workspace_root: PathBuf,
+    models: TieredModelConfig,
+    clients: HashMap<ModelRole, ClientConfig>,
+    max_tokens: u32,
+}
+
+#[async_trait::async_trait]
+impl SubagentLlmDelegate for RuntimeSubagentDelegate {
+    async fn run_subagent(
+        &self,
+        role: ModelRole,
+        task: &str,
+        paths: &[String],
+        allowed_capabilities: CapabilityMask,
+        context_summary: &str,
+        worktree_path: Option<&Path>,
+    ) -> Result<String> {
+        let effective_root = worktree_path.unwrap_or(&self.workspace_root);
+        let child_state =
+            Arc::new(ToolRuntimeState::new(effective_root, false)?.with_ephemeral(true));
+        let child_registry = Arc::new(CoreToolRegistry::new(child_state));
+
+        let mut cfg = AgentConfig::from_env(effective_root).with_session_db(None);
+        cfg.models = self.models.clone();
+        cfg.forced_role = Some(role);
+        cfg.enable_subagent_delegate = false;
+        cfg.max_tool_iterations = 8;
+        cfg.max_tokens = self.max_tokens;
+        cfg.system_prompt = format!(
+            "You are an isolated omp-rs {role:?} subagent with capabilities {:?}. \
+             Focus strictly on the assigned task and return a concise, verified result.",
+            allowed_capabilities.capabilities()
+        );
+
+        let router = if let (Some(coder), Some(explorer), Some(advisor)) = (
+            self.clients.get(&ModelRole::Coder),
+            self.clients.get(&ModelRole::Explorer),
+            self.clients.get(&ModelRole::Advisor),
+        ) {
+            TieredRouter::with_client_configs(coder.clone(), explorer.clone(), advisor.clone())?
+        } else {
+            TieredRouter::from_config(&cfg.models)?
+        };
+
+        let mut child = AgentRuntime::new(cfg, child_registry, router)?;
+        let scoped_prompt = if paths.is_empty() && context_summary.is_empty() {
+            task.to_string()
+        } else {
+            format!(
+                "Task: {task}\nTarget paths: {}\n\nContext:\n{context_summary}",
+                paths.join(", ")
+            )
+        };
+        let report = child.run_prompt(&scoped_prompt, &NoopEventSink).await?;
+        Ok(report.final_text)
+    }
 }
 
 impl AgentRuntime {
@@ -271,9 +340,30 @@ impl AgentRuntime {
             checkpoints: Vec::new(),
             turn_counter: 0,
             consecutive_failures: 0,
+            last_emitted_role: None,
             abort_flag: Arc::new(AtomicBool::new(false)),
             abort_notify: Arc::new(Notify::new()),
         };
+
+        if runtime.config.enable_subagent_delegate
+            && runtime.tools.state().get_subagent_delegate().is_none()
+        {
+            let mut clients = HashMap::new();
+            for role in [ModelRole::Coder, ModelRole::Explorer, ModelRole::Advisor] {
+                if let Some(cfg) = runtime.router.client_config(role) {
+                    clients.insert(role, cfg.clone());
+                }
+            }
+            runtime
+                .tools
+                .state()
+                .set_subagent_delegate(Arc::new(RuntimeSubagentDelegate {
+                    workspace_root: runtime.config.workspace_root.clone(),
+                    models: runtime.config.models.clone(),
+                    clients,
+                    max_tokens: runtime.config.max_tokens,
+                }));
+        }
 
         if runtime.config.resume_session_id.is_some() {
             let lineage = runtime.session_store.active_lineage(&runtime.session_id)?;
@@ -427,6 +517,11 @@ impl AgentRuntime {
             } else {
                 CapabilityMask::for_role(active_role)
             };
+
+            if self.last_emitted_role != Some(active_role) {
+                self.last_emitted_role = Some(active_role);
+                sink.emit(AgentEvent::RoleChanged { role: active_role });
+            }
 
             sink.emit(AgentEvent::TurnStarted {
                 turn_index: self.turn_counter,
@@ -784,6 +879,104 @@ impl AgentRuntime {
         })
     }
 
+    /// Forks the active `SQLite` session branch while preserving the byte-immutable KV prefix.
+    pub fn fork_current_session(&mut self, label: Option<&str>) -> Result<String> {
+        let head = self
+            .session_store
+            .active_lineage(&self.session_id)?
+            .last()
+            .map(|n| n.id.clone());
+        let new_sid = self
+            .session_store
+            .fork_from(&self.session_id, head.as_deref())?;
+        let turns = self.prefix_builder.turns().len();
+        self.prefix_builder = self.prefix_builder.fork_at(turns)?;
+        self.prefix_builder.assert_prefix_invariant()?;
+        self.session_id.clone_from(&new_sid);
+        self.checkpoints.clear();
+        let _ = label;
+        Ok(new_sid)
+    }
+
+    /// Starts a fresh session sharing the locked baseline prefix.
+    pub fn new_fresh_session(&mut self) -> Result<String> {
+        let new_sid = self
+            .session_store
+            .create_session(&self.baseline_prefix_blake3)?;
+        self.prefix_builder = self.prefix_builder.fork_at(0)?;
+        self.prefix_builder.assert_prefix_invariant()?;
+        self.session_id.clone_from(&new_sid);
+        self.checkpoints.clear();
+        self.turn_counter = 0;
+        self.consecutive_failures = 0;
+        self.last_emitted_role = None;
+        Ok(new_sid)
+    }
+
+    /// Flushes staged `CoW` `SpeculativeVfs` mutations to disk and runs write-gated batch LSP checks.
+    pub async fn commit_speculative_vfs(&self) -> Result<serde_json::Value> {
+        let report = self.tools.state().commit_vfs()?;
+        let mut committed = Vec::new();
+        committed.extend(report.written.iter().cloned());
+        committed.extend(report.deleted.iter().cloned());
+        let diag = if committed.is_empty() {
+            String::new()
+        } else if let Some(daemon) = &self.tools.state().daemon {
+            daemon
+                .batch_diagnostics(committed.clone())
+                .await
+                .ok()
+                .map(|(_items, s)| s)
+                .unwrap_or_default()
+        } else {
+            let abs: Vec<PathBuf> = committed
+                .iter()
+                .map(|rel| self.config.workspace_root.join(rel))
+                .collect();
+            self.tools
+                .state()
+                .lsp
+                .check_paths(&self.config.workspace_root, &abs)
+                .await
+                .format_for_llm()
+        };
+        Ok(serde_json::json!({
+            "written": report.written,
+            "deleted": report.deleted,
+            "diagnostics": diag
+        }))
+    }
+
+    /// Discards all uncommitted `SpeculativeVfs` edits and returns their relative paths.
+    pub fn discard_speculative_vfs(&self) -> Vec<PathBuf> {
+        let mut vfs = self.tools.state().vfs.write();
+        let dirty = vfs.dirty_paths();
+        vfs.discard();
+        dirty
+    }
+
+    /// Queries the session's hybrid `MemoryStore` and returns top matching hits.
+    pub fn recall_memory_text(&self, query: &str) -> Result<Vec<omp_memory::RecallHit>> {
+        let store = self.tools.state().memory_store()?;
+        store
+            .recall(RecallQuery::new(query).with_limit(5))
+            .map_err(|e| OmpError::Session(e.to_string()))
+    }
+
+    /// Formats a concise runtime status summary for `/status`.
+    pub fn status_summary(&self) -> String {
+        let dirty_count = self.tools.state().vfs.read().dirty_paths().len();
+        let mounted = self.tools.state().mounted_toolset_names();
+        format!(
+            "session={} turns={} prefix={} vfs_dirty={} mounted_toolsets={:?}",
+            self.session_id,
+            self.turn_counter,
+            &self.baseline_prefix_blake3[..12],
+            dirty_count,
+            mounted
+        )
+    }
+
     /// Interactive event loop handling [`UiCommand`]s from TUI or RPC bridges.
     pub async fn run_command_loop(
         &mut self,
@@ -806,13 +999,80 @@ impl AgentRuntime {
                         });
                     }
                 }
-                Ok(UiCommand::RewindLastTurn) => {
-                    if let Err(err) = self.rewind_last_turn() {
-                        sink.emit(AgentEvent::Error {
+                Ok(UiCommand::RewindLastTurn) => match self.rewind_last_turn() {
+                    Ok(rewound) => sink.emit(AgentEvent::SystemNotice {
+                        message: if rewound {
+                            "Rewound to previous turn checkpoint.".to_string()
+                        } else {
+                            "Nothing to rewind.".to_string()
+                        },
+                    }),
+                    Err(err) => sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    }),
+                },
+                Ok(UiCommand::ForkSession { label }) => {
+                    match self.fork_current_session(label.as_deref()) {
+                        Ok(new_sid) => {
+                            let tag = label.as_deref().unwrap_or("branch");
+                            sink.emit(AgentEvent::SystemNotice {
+                                message: format!("Forked session ({tag}) -> {new_sid}"),
+                            });
+                        }
+                        Err(err) => sink.emit(AgentEvent::Error {
                             message: err.to_string(),
-                        });
+                        }),
                     }
                 }
+                Ok(UiCommand::NewSession) => match self.new_fresh_session() {
+                    Ok(new_sid) => sink.emit(AgentEvent::SystemNotice {
+                        message: format!("Started fresh session: {new_sid}"),
+                    }),
+                    Err(err) => sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    }),
+                },
+                Ok(UiCommand::CommitVfs) => match self.commit_speculative_vfs().await {
+                    Ok(rep) => sink.emit(AgentEvent::SystemNotice {
+                        message: format!("Committed VFS: {rep}"),
+                    }),
+                    Err(err) => sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    }),
+                },
+                Ok(UiCommand::DiscardVfs) => {
+                    let paths = self.discard_speculative_vfs();
+                    sink.emit(AgentEvent::SystemNotice {
+                        message: format!("Discarded {} staged file(s).", paths.len()),
+                    });
+                }
+                Ok(UiCommand::ShowStatus) => {
+                    sink.emit(AgentEvent::SystemNotice {
+                        message: self.status_summary(),
+                    });
+                }
+                Ok(UiCommand::RecallMemory { query }) => match self.recall_memory_text(&query) {
+                    Ok(hits) => {
+                        let summary = if hits.is_empty() {
+                            format!("No memory hits for '{query}'.")
+                        } else {
+                            hits.iter()
+                                .map(|h| {
+                                    format!(
+                                        "- [{}] {}",
+                                        h.record.title.as_deref().unwrap_or("memory"),
+                                        h.record.content
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        sink.emit(AgentEvent::SystemNotice { message: summary });
+                    }
+                    Err(err) => sink.emit(AgentEvent::Error {
+                        message: err.to_string(),
+                    }),
+                },
                 Ok(UiCommand::AbortStream) => {
                     self.request_abort();
                 }
@@ -1140,5 +1400,175 @@ mod tests {
         // Verify lazy toolset mount landed in TailDelta on turn #3 (body #2).
         assert!(recorded_bodies[2].contains("mounted_toolsets"));
         assert!(recorded_bodies[2].contains("docs"));
+    }
+
+    fn init_git_repo_with_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+        for args in [
+            ["init", "."].as_slice(),
+            ["config", "user.name", "omp-test"].as_slice(),
+            ["config", "user.email", "omp-test@example.com"].as_slice(),
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let target_file = dir.join(name);
+        fs::write(&target_file, content).expect("write");
+        for args in [["add", "."].as_slice(), ["commit", "-m", "init"].as_slice()] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        target_file
+    }
+
+    #[tokio::test]
+    async fn subagent_delegates_to_child_runtime_in_isolated_worktree_and_merges_back() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target_file = init_git_repo_with_file(
+            temp.path(),
+            "lib.rs",
+            "pub fn answer() -> i32 {\n    10\n}\n",
+        );
+
+        let h2 = line_hash3("    10");
+        // Request 0 (parent turn 1): parent invokes subagent(role="coder", worktree=true)
+        // Request 1 (child subagent turn 1): child edits lib.rs via hash_edit in isolated worktree
+        // Request 2 (child subagent turn 2): child returns summary text
+        // Request 3 (parent turn 2): parent acknowledges merged worktree edit
+        let (base_url, srv) = spawn_sse_server(vec![
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("call_sub"),
+                            Some("subagent"),
+                            r#"{"task":"Change answer() to return 42","role":"coder","worktree":true,"paths":["lib.rs"]}"#,
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 400, 0, 20)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        openai_tool_chunk(
+                            0,
+                            Some("call_child_edit"),
+                            Some("hash_edit"),
+                            &format!(
+                                r#"{{"path":"lib.rs","edits":[{{"start_anchor":"2:{h2}","replacement":"    42"}}]}}"#
+                            ),
+                        ),
+                    ),
+                    (0, openai_done_chunk("tool_calls", 300, 0, 18)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        format!(
+                            "data: {}\n\n",
+                            serde_json::json!({
+                                "choices": [{"index": 0, "delta": {"content": "Child updated answer() to 42."}}]
+                            })
+                        ),
+                    ),
+                    (0, openai_done_chunk("stop", 350, 280, 12)),
+                ],
+            },
+            MockSseScript {
+                chunks: vec![
+                    (
+                        0,
+                        format!(
+                            "data: {}\n\n",
+                            serde_json::json!({
+                                "choices": [{"index": 0, "delta": {"content": "Subagent completed and merged."}}]
+                            })
+                        ),
+                    ),
+                    (0, openai_done_chunk("stop", 600, 380, 10)),
+                ],
+            },
+        ])
+        .await;
+
+        let endpoint = ModelEndpoint {
+            provider: "mock".to_string(),
+            model: "gpt-5.2-codex".to_string(),
+            base_url,
+            api_key_env: "OMP_API_KEY".to_string(),
+            wire: WireProtocol::OpenAiChat,
+        };
+        let client_cfg = ClientConfig::with_api_key(&endpoint, "mock-key");
+        let router = AgentRuntime::router_from_single_client(client_cfg).expect("router");
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), false)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let cfg = AgentConfig::from_env(temp.path());
+        let mut runtime = AgentRuntime::new(cfg, registry, router).expect("runtime");
+
+        let sink = CollectSink::default();
+        let report = runtime
+            .run_prompt("Delegate lib.rs fix to coder worktree subagent", &sink)
+            .await
+            .expect("run_prompt");
+        srv.await.expect("srv");
+
+        assert_eq!(report.final_text, "Subagent completed and merged.");
+        assert!(
+            fs::read_to_string(&target_file)
+                .expect("read")
+                .contains("    42")
+        );
+    }
+
+    #[tokio::test]
+    async fn command_loop_supports_fork_commit_vfs_discard_and_status() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("note.txt");
+        fs::write(&target, "before\n").expect("write");
+
+        let state = Arc::new(
+            ToolRuntimeState::new(temp.path(), true)
+                .expect("state")
+                .with_ephemeral(true),
+        );
+        state
+            .vfs
+            .write()
+            .write_str("note.txt", "after\n")
+            .expect("stage");
+        let registry = Arc::new(CoreToolRegistry::new(state));
+        let cfg = AgentConfig::from_env(temp.path()).with_speculative(true);
+        let mut runtime = AgentRuntime::with_default_router(cfg, registry).expect("runtime");
+
+        let initial_sid = runtime.session_id().to_string();
+        let forked_sid = runtime.fork_current_session(Some("alt")).expect("fork");
+        assert_ne!(forked_sid, initial_sid);
+
+        let committed = runtime.commit_speculative_vfs().await.expect("commit");
+        assert!(
+            committed["written"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+        assert_eq!(fs::read_to_string(&target).expect("disk"), "after\n");
+
+        assert!(runtime.status_summary().contains(&forked_sid));
     }
 }

@@ -390,12 +390,26 @@ pub enum ProtocolRequest {
     SessionNew {
         id: Option<Value>,
     },
+    Fork {
+        id: Option<Value>,
+        label: Option<String>,
+    },
     Prompt {
         id: Option<Value>,
         text: String,
     },
     Rewind {
         id: Option<Value>,
+    },
+    CommitVfs {
+        id: Option<Value>,
+    },
+    DiscardVfs {
+        id: Option<Value>,
+    },
+    RecallMemory {
+        id: Option<Value>,
+        query: String,
     },
     Abort {
         id: Option<Value>,
@@ -428,6 +442,12 @@ pub fn parse_rpc_line(line: &str) -> std::result::Result<ProtocolRequest, String
         return Ok(match cmd {
             UiCommand::SubmitPrompt { text } => ProtocolRequest::Prompt { id: None, text },
             UiCommand::RewindLastTurn => ProtocolRequest::Rewind { id: None },
+            UiCommand::ForkSession { label } => ProtocolRequest::Fork { id: None, label },
+            UiCommand::NewSession => ProtocolRequest::SessionNew { id: None },
+            UiCommand::CommitVfs => ProtocolRequest::CommitVfs { id: None },
+            UiCommand::DiscardVfs => ProtocolRequest::DiscardVfs { id: None },
+            UiCommand::ShowStatus => ProtocolRequest::Status { id: None },
+            UiCommand::RecallMemory { query } => ProtocolRequest::RecallMemory { id: None, query },
             UiCommand::AbortStream => ProtocolRequest::Abort { id: None },
             UiCommand::Quit => ProtocolRequest::Shutdown { id: None },
         });
@@ -445,12 +465,31 @@ pub fn parse_jsonrpc_request(line: &str) -> std::result::Result<ProtocolRequest,
             client_info: rpc.params.get("clientInfo").cloned(),
         }),
         "session/new" => Ok(ProtocolRequest::SessionNew { id: rpc.id }),
+        "session/fork" | "fork" => {
+            let label = rpc
+                .params
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(ProtocolRequest::Fork { id: rpc.id, label })
+        }
         "session/prompt" | "prompt" | "submit_prompt" => {
             let text = extract_prompt_text(&rpc.params)
                 .ok_or_else(|| "missing prompt text in params".to_string())?;
             Ok(ProtocolRequest::Prompt { id: rpc.id, text })
         }
         "rewind" | "rewind_last_turn" => Ok(ProtocolRequest::Rewind { id: rpc.id }),
+        "vfs/commit" | "commit" => Ok(ProtocolRequest::CommitVfs { id: rpc.id }),
+        "vfs/discard" | "discard" => Ok(ProtocolRequest::DiscardVfs { id: rpc.id }),
+        "memory/recall" | "recall" => {
+            let query = rpc
+                .params
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing query string in params".to_string())?
+                .to_string();
+            Ok(ProtocolRequest::RecallMemory { id: rpc.id, query })
+        }
         "session/cancel" | "abort" | "abort_stream" => Ok(ProtocolRequest::Abort { id: rpc.id }),
         "status" => Ok(ProtocolRequest::Status { id: rpc.id }),
         "shutdown" | "quit" => Ok(ProtocolRequest::Shutdown { id: rpc.id }),
@@ -514,6 +553,10 @@ pub fn agent_event_to_acp_notification(session_id: &str, event: &AgentEvent) -> 
             "turnIndex": turn_index,
             "model": model
         }),
+        AgentEvent::RoleChanged { role } => json!({
+            "sessionUpdate": "role_changed",
+            "role": role
+        }),
         AgentEvent::TurnMetrics {
             input_tokens,
             cached_tokens,
@@ -529,6 +572,10 @@ pub fn agent_event_to_acp_notification(session_id: &str, event: &AgentEvent) -> 
         AgentEvent::TurnFinished { stop_reason } => json!({
             "sessionUpdate": "turn_finished",
             "stopReason": stop_reason
+        }),
+        AgentEvent::SystemNotice { message } => json!({
+            "sessionUpdate": "system_notice",
+            "message": message
         }),
         AgentEvent::Error { message } => json!({
             "sessionUpdate": "error",
@@ -601,7 +648,11 @@ impl EventSink for StdoutTextSink {
             AgentEvent::Error { message } => {
                 let _ = writeln!(io::stderr(), "error: {message}");
             }
+            AgentEvent::SystemNotice { message } => {
+                let _ = writeln!(io::stderr(), "[omp] {message}");
+            }
             AgentEvent::TurnStarted { .. }
+            | AgentEvent::RoleChanged { .. }
             | AgentEvent::ToolPreflightStarted { .. }
             | AgentEvent::ToolCompleted { .. }
             | AgentEvent::TurnMetrics { .. } => {}
@@ -1033,6 +1084,28 @@ async fn run_rpc_stdio(
                 let rewound = runtime.rewind_last_turn()?;
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "rewound": rewound })))?;
             }
+            Ok(ProtocolRequest::Fork { id, label }) => {
+                let new_sid = runtime.fork_current_session(label.as_deref())?;
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "sessionId": new_sid })),
+                )?;
+            }
+            Ok(ProtocolRequest::CommitVfs { id }) => {
+                let rep = runtime.commit_speculative_vfs().await?;
+                write_json_line(&mut stdout, &jsonrpc_ok(id, &rep))?;
+            }
+            Ok(ProtocolRequest::DiscardVfs { id }) => {
+                let discarded = runtime.discard_speculative_vfs();
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "discarded": discarded })),
+                )?;
+            }
+            Ok(ProtocolRequest::RecallMemory { id, query }) => {
+                let hits = runtime.recall_memory_text(&query)?;
+                write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "hits": hits })))?;
+            }
             Ok(ProtocolRequest::Abort { id }) => {
                 runtime.request_abort();
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "aborted": true })))?;
@@ -1092,6 +1165,28 @@ async fn run_acp_stdio(agent_cfg: AgentConfig, registry: Arc<CoreToolRegistry>) 
             Ok(ProtocolRequest::Rewind { id }) => {
                 let rewound = runtime.rewind_last_turn()?;
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "rewound": rewound })))?;
+            }
+            Ok(ProtocolRequest::Fork { id, label }) => {
+                let new_sid = runtime.fork_current_session(label.as_deref())?;
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "sessionId": new_sid })),
+                )?;
+            }
+            Ok(ProtocolRequest::CommitVfs { id }) => {
+                let rep = runtime.commit_speculative_vfs().await?;
+                write_json_line(&mut stdout, &jsonrpc_ok(id, &rep))?;
+            }
+            Ok(ProtocolRequest::DiscardVfs { id }) => {
+                let discarded = runtime.discard_speculative_vfs();
+                write_json_line(
+                    &mut stdout,
+                    &jsonrpc_ok(id, &json!({ "discarded": discarded })),
+                )?;
+            }
+            Ok(ProtocolRequest::RecallMemory { id, query }) => {
+                let hits = runtime.recall_memory_text(&query)?;
+                write_json_line(&mut stdout, &jsonrpc_ok(id, &json!({ "hits": hits })))?;
             }
             Ok(ProtocolRequest::Shutdown { id }) => {
                 write_json_line(&mut stdout, &jsonrpc_ok(id, &Value::Null))?;

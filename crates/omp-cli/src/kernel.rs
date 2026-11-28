@@ -159,6 +159,166 @@ while True:
     _REAL_STDOUT.flush()
 "#;
 
+const JS_KERNEL_HARNESS: &str = r"
+const readline = require('readline');
+const vm = require('vm');
+const util = require('util');
+
+let nextReqId = 0;
+const pendingBridge = new Map();
+
+function bridgeCall(method, args) {
+    return new Promise((resolve, reject) => {
+        nextReqId += 1;
+        const id = nextReqId;
+        pendingBridge.set(id, { resolve, reject });
+        process.stdout.write(JSON.stringify({ __omp_bridge__: method, id, args }) + '\n');
+    });
+}
+
+function readTool(path, startLine = null, endLine = null) {
+    const args = { path };
+    if (startLine !== null && startLine !== undefined) args.start_line = Number(startLine);
+    if (endLine !== null && endLine !== undefined) args.end_line = Number(endLine);
+    return bridgeCall('tool.read', args);
+}
+
+function searchTool(pattern, path = null, mode = 'regex', maxResults = 50) {
+    const args = { pattern, mode, max_results: Number(maxResults) };
+    if (path !== null && path !== undefined) args.path = path;
+    return bridgeCall('tool.search', args);
+}
+
+const tool = { read: readTool, search: searchTool };
+let outChunks = [];
+let errChunks = [];
+
+function createSandbox() {
+    const ctx = {
+        read: readTool,
+        search: searchTool,
+        tool,
+        console: {
+            log: (...a) => outChunks.push(util.format(...a) + '\n'),
+            info: (...a) => outChunks.push(util.format(...a) + '\n'),
+            warn: (...a) => errChunks.push(util.format(...a) + '\n'),
+            error: (...a) => errChunks.push(util.format(...a) + '\n'),
+        },
+        Buffer,
+        JSON,
+        Math,
+        Date,
+    };
+    return vm.createContext(ctx);
+}
+
+let sandbox = createSandbox();
+const reserved = new Set(['read', 'search', 'tool', 'console', 'Buffer', 'JSON', 'Math', 'Date']);
+
+async function evalCell(code) {
+    outChunks = [];
+    errChunks = [];
+    const lines = code.trimEnd().split('\n');
+    let body = code;
+    if (lines.length > 0) {
+        const last = lines[lines.length - 1].trim();
+        if (
+            last &&
+            !last.startsWith('return ') &&
+            !last.startsWith('const ') &&
+            !last.startsWith('let ') &&
+            !last.startsWith('var ') &&
+            !last.startsWith('function ') &&
+            !last.startsWith('for ') &&
+            !last.startsWith('while ') &&
+            !last.startsWith('if ') &&
+            !last.startsWith('//') &&
+            !last.endsWith('}')
+        ) {
+            const candidate = [...lines.slice(0, -1), `return (${last.replace(/;$/, '')});`].join('\n');
+            try {
+                vm.runInContext(`(async function() {\n${candidate}\n})`, sandbox);
+                body = candidate;
+            } catch (_) {
+                body = code;
+            }
+        }
+    }
+    const fn = vm.runInContext(`(async function() {\n${body}\n})`, sandbox);
+    const val = await fn();
+    const renderedVal = val === undefined ? null : (typeof val === 'string' ? val : util.inspect(val));
+    return { stdout: outChunks.join(''), stderr: errChunks.join(''), value: renderedVal };
+}
+
+function inspectVars() {
+    const summary = {};
+    for (const key of Object.keys(sandbox).sort()) {
+        if (key.startsWith('_') || reserved.has(key)) continue;
+        const v = sandbox[key];
+        if (typeof v === 'function') continue;
+        let repr = typeof v === 'string' ? JSON.stringify(v) : util.inspect(v);
+        if (repr.length > 200) repr = repr.slice(0, 200) + '...';
+        summary[key] = { type: v === null ? 'null' : typeof v, repr };
+    }
+    return summary;
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    if (msg.id !== undefined && msg.op === undefined && pendingBridge.has(msg.id)) {
+        const waiter = pendingBridge.get(msg.id);
+        pendingBridge.delete(msg.id);
+        if (msg.ok) waiter.resolve(msg.result);
+        else waiter.reject(new Error(msg.error || 'bridge call failed'));
+        return;
+    }
+    const cid = msg.id ?? 0;
+    const op = msg.op ?? 'eval';
+    let reply;
+    try {
+        if (op === 'eval') {
+            const res = await evalCell(msg.code || '');
+            reply = { __omp_done__: true, id: cid, ok: true, stdout: res.stdout, stderr: res.stderr, value: res.value };
+        } else if (op === 'reset') {
+            sandbox = createSandbox();
+            reply = { __omp_done__: true, id: cid, ok: true, reset: true };
+        } else if (op === 'inspect_vars') {
+            reply = { __omp_done__: true, id: cid, ok: true, vars: inspectVars() };
+        } else {
+            reply = { __omp_done__: true, id: cid, ok: false, error: `unknown kernel op: ${op}` };
+        }
+    } catch (err) {
+        reply = { __omp_done__: true, id: cid, ok: false, error: err && err.stack ? err.stack : String(err) };
+    }
+    process.stdout.write(JSON.stringify(reply) + '\n');
+});
+";
+
+/// Language runtime supported by [`KernelManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelLanguage {
+    Python,
+    JavaScript,
+}
+
+impl KernelLanguage {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.unwrap_or("python").trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => Ok(Self::Python),
+            "js" | "javascript" | "node" | "bun" => Ok(Self::JavaScript),
+            other => Err(OmpError::InvalidArgs {
+                tool: "load_toolset".to_string(),
+                message: format!(
+                    "unsupported kernel language '{other}'; expected 'python' or 'js'"
+                ),
+            }),
+        }
+    }
+}
+
 /// Async callback used by the Python kernel loopback bridge to invoke `read` and `search`.
 #[async_trait]
 pub trait LoopbackToolBridge: Send + Sync + 'static {
@@ -184,7 +344,7 @@ pub struct KernelVarSummary {
     pub repr: String,
 }
 
-/// Persistent `python3 -u` subprocess with framed NDJSON loopback bridge for `tool.read` / `tool.search`.
+/// Persistent `python3 -u` or `node`/`bun` subprocess with framed NDJSON loopback bridge for `tool.read` / `tool.search`.
 pub struct PythonKernelSession {
     child: Child,
     stdin: ChildStdin,
@@ -195,19 +355,34 @@ pub struct PythonKernelSession {
 impl PythonKernelSession {
     /// Spawns a persistent unbuffered Python kernel confined to `workspace_root` with secret envs stripped.
     pub fn spawn(workspace_root: &Path) -> Result<Self> {
-        let candidates = if cfg!(windows) {
-            ["python", "python3"]
-        } else {
-            ["python3", "python"]
+        Self::spawn_lang(KernelLanguage::Python, workspace_root)
+    }
+
+    /// Spawns a persistent Python or JavaScript kernel confined to `workspace_root` with secret envs stripped.
+    pub fn spawn_lang(language: KernelLanguage, workspace_root: &Path) -> Result<Self> {
+        let candidates: &[&str] = match language {
+            KernelLanguage::Python => {
+                if cfg!(windows) {
+                    &["python", "python3"]
+                } else {
+                    &["python3", "python"]
+                }
+            }
+            KernelLanguage::JavaScript => &["bun", "node"],
         };
 
         let mut last_err = None;
         for bin in candidates {
             let mut cmd = Command::new(bin);
-            cmd.arg("-u")
-                .arg("-c")
-                .arg(PYTHON_KERNEL_HARNESS)
-                .current_dir(workspace_root)
+            match language {
+                KernelLanguage::Python => {
+                    cmd.arg("-u").arg("-c").arg(PYTHON_KERNEL_HARNESS);
+                }
+                KernelLanguage::JavaScript => {
+                    cmd.arg("-e").arg(JS_KERNEL_HARNESS);
+                }
+            }
+            cmd.current_dir(workspace_root)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -219,10 +394,10 @@ impl PythonKernelSession {
             match cmd.spawn() {
                 Ok(mut child) => {
                     let stdin = child.stdin.take().ok_or_else(|| {
-                        OmpError::Session("python kernel missing stdin pipe".to_string())
+                        OmpError::Session("kernel missing stdin pipe".to_string())
                     })?;
                     let stdout = child.stdout.take().ok_or_else(|| {
-                        OmpError::Session("python kernel missing stdout pipe".to_string())
+                        OmpError::Session("kernel missing stdout pipe".to_string())
                     })?;
                     return Ok(Self {
                         child,
@@ -236,7 +411,7 @@ impl PythonKernelSession {
         }
 
         Err(OmpError::Session(format!(
-            "failed to spawn persistent Python kernel (`python3`/`python`): {}",
+            "failed to spawn persistent {language:?} kernel ({candidates:?}): {}",
             last_err.map_or_else(|| "not found".to_string(), |e| e.to_string())
         )))
     }
@@ -423,28 +598,50 @@ async fn dispatch_bridge_method(
     }
 }
 
-/// Lazy, thread-safe manager holding the persistent Python kernel for `load_toolset("kernel")`.
+/// Lazy, thread-safe manager holding persistent Python and JS kernels for `load_toolset("kernel")`.
 pub struct KernelManager {
     workspace_root: PathBuf,
-    session: Mutex<Option<PythonKernelSession>>,
+    python_session: Mutex<Option<PythonKernelSession>>,
+    js_session: Mutex<Option<PythonKernelSession>>,
 }
 
 impl KernelManager {
     pub fn new(workspace_root: impl AsRef<Path>) -> Self {
         Self {
             workspace_root: workspace_root.as_ref().to_path_buf(),
-            session: Mutex::new(None),
+            python_session: Mutex::new(None),
+            js_session: Mutex::new(None),
         }
     }
 
-    /// Dispatches `eval`, `reset`, or `inspect_vars` against the persistent Python subprocess.
+    /// Dispatches `eval`, `reset`, or `inspect_vars` against the persistent Python or JS subprocess.
     pub async fn dispatch_op(
         &self,
         op: &str,
         args: &Value,
         bridge: &dyn LoopbackToolBridge,
     ) -> Result<Value> {
-        let mut guard = self.session.lock().await;
+        let lang = KernelLanguage::parse(
+            args.get("language")
+                .or_else(|| args.get("lang"))
+                .and_then(Value::as_str),
+        )?;
+        let slot = match lang {
+            KernelLanguage::Python => &self.python_session,
+            KernelLanguage::JavaScript => &self.js_session,
+        };
+        self.dispatch_session_op(lang, slot, op, args, bridge).await
+    }
+
+    async fn dispatch_session_op(
+        &self,
+        lang: KernelLanguage,
+        slot: &Mutex<Option<PythonKernelSession>>,
+        op: &str,
+        args: &Value,
+        bridge: &dyn LoopbackToolBridge,
+    ) -> Result<Value> {
+        let mut guard = slot.lock().await;
         if let Some(existing) = guard.as_mut()
             && !existing.is_alive()
         {
@@ -468,7 +665,7 @@ impl KernelManager {
                     .unwrap_or(DEFAULT_KERNEL_TIMEOUT_MS);
 
                 if guard.is_none() {
-                    *guard = Some(PythonKernelSession::spawn(&self.workspace_root)?);
+                    *guard = Some(PythonKernelSession::spawn_lang(lang, &self.workspace_root)?);
                 }
                 let session = guard.as_mut().expect("spawned session");
                 let res = session.eval(code, bridge, timeout_ms).await;
@@ -616,5 +813,34 @@ mod tests {
             .await
             .expect("inspect after reset");
         assert_eq!(after_reset["vars"], json!({}));
+
+        // Language parsing rejects unsupported languages cleanly.
+        let bad_lang = mgr
+            .dispatch_op("eval", &json!({ "language": "ruby", "code": "1" }), &bridge)
+            .await;
+        assert!(bad_lang.is_err());
+
+        // If bun or node is installed on the host, test JS loopback kernel end-to-end as well.
+        if let Ok(js_res) = mgr
+            .dispatch_op(
+                "eval",
+                &json!({
+                    "language": "js",
+                    "code": "const txt = (await tool.read('sample.txt')).trim();\nconsole.log('js_ok', txt);\ntxt.length"
+                }),
+                &bridge,
+            )
+            .await
+        {
+            assert_eq!(js_res["ok"], true);
+            assert_eq!(js_res["value"], "15");
+            assert!(
+                js_res["stdout"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("js_ok hello_from_file")
+            );
+            assert_eq!(js_res["bridge_calls"], 1);
+        }
     }
 }
